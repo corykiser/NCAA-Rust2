@@ -111,8 +111,8 @@ a model of the competition, which comes from published pick rates:
 
 ```bash
 # Fetch ESPN's pick rates and optimize for winning a 200-person pool
-cargo run --release -- --portfolio 3 --objective first-place \
-    --fetch-picks 2024 --pool-entries 200
+cargo run --release -- --tournament-year 2027 --portfolio 3 \
+    --objective first-place --fetch-picks 2027 --pool-entries 200
 ```
 
 Against the real 2023 ESPN field, scoring each portfolio by how often it
@@ -231,9 +231,16 @@ regardless, and both are also free:
 
 - **The field**: `ncaa-api.henrygd.me/brackets/basketball-men/d1/{year}` — the
   NCAA's published bracket, with every seed, the region names, and the Final
-  Four pairing. Fetched automatically for `--tournament-year`.
+  Four pairing. Fetched automatically, for `--tournament-year` or the
+  tournament that ends the season.
 - **The opposing pool**: ESPN Tournament Challenge pick rates, via
   `--fetch-picks {year}` (see [Objectives](#objectives)).
+
+Schools are matched between feeds on the NCAA's id for them, not on their
+names, which every feed abbreviates differently (`src/team_ids.csv`).
+
+Each source has its own cache, refreshed after six hours. If the refresh fails,
+a copy up to a week old is used with a warning rather than thrown away.
 
 The 2023 CSV is kept because the tests and `bench` run against a real, fixed
 field. It is not a data source for a current bracket — 538's endpoints now
@@ -258,9 +265,26 @@ cargo run --release -- --tournament-year 2027 --portfolio 3 \
     --objective first-place --fetch-picks 2027 --pool-entries 200
 ```
 
-The season string defaults to the current one (`2026-2027` from July 2026
-onward), and the tournament year is derived from it. Before November the game
-log is empty and the tool says so rather than producing ratings from nothing.
+The season and the tournament year are one choice: give either and the other
+follows, and a pair that disagrees is an error. With neither, it is the current
+season (`2026-2027` from July 2026 onward). Before November the game log is
+empty and the tool says so rather than producing ratings from nothing.
+
+Before Selection Sunday there is no bracket to fill in, and the tool stops and
+says so. To see what it does before then, `--sample-bracket` uses the 2024 field
+as a stand-in; those are not this year's teams.
+
+### The Opening Round
+
+From 2027 the field is 76 teams, and twelve opening-round games on Tuesday and
+Wednesday decide who gets the last twelve of the 64 bracket slots. You can run
+the optimizer before they are played. An undecided slot is shown as
+`Texas/NC State` and rated as a weighted mix of the two schools, and picking it
+means picking whichever one gets through; `--lock-team` accepts either name.
+
+The bracket is fetched again on each run until every slot is settled, so
+rerunning on Thursday morning picks up the winners. The same applies to the four
+First Four games of the 68-team years.
 
 ### Key Options
 
@@ -268,7 +292,10 @@ log is empty and the tool says so rather than producing ratings from nothing.
 |--------|-------------|---------|
 | `--optimization-mode` | `exact`, `ga`, `hybrid`, or `legacy` (single bracket) | `exact` |
 | `--portfolio N` | Number of brackets to generate | - |
-| `--portfolio-strategy` | `ga-whole`, `ga-sequential`, `annealing`, `champion`, `diverse` | `ga-whole` |
+| `--portfolio-strategy` | `exact-basis`, `ga-whole`, `ga-sequential`, `annealing`, `champion`, `diverse` | `exact-basis` |
+| `--tournament-year` | Tournament to fill in; also selects its season | Current season's |
+| `--season` | Season to rate teams on, e.g. `2026-2027` | `--tournament-year`'s |
+| `--sample-bracket` | Use the 2024 field as a stand-in before the bracket is out | false |
 | `--lock-team` | Pin a team to a round, e.g. `"Duke:FinalFour"` (repeatable) | - |
 | `--generations N` | GA generations per optimization | 200 |
 | `--pool-size N` | Number of Monte Carlo scenarios | 10000 |
@@ -294,8 +321,13 @@ Locks that cannot hold together are rejected up front:
 Error: Houston and Alabama cannot both win their round-5 game — they meet there
 ```
 
-Team names must identify exactly one team. An ambiguous or unknown name is an
-error with suggestions, never a silent guess at a different school.
+Locks hold in every bracket of a portfolio, whichever strategy builds it. The
+`champion` strategy needs a different champion per bracket, so locking a team to
+`Winner` leaves it one bracket to make, and it says so.
+
+A team name must be the team's own, in any feed's spelling of it (`UConn`,
+`Connecticut`). Anything else is an error with suggestions, never a silent guess
+at a different school.
 
 ### Data Integrity
 
@@ -356,6 +388,7 @@ src/
 ├── ga.rs            # Genetic algorithm (MonteCarloScenarios, TeamRoundMutator, LockSet)
 ├── ingest.rs        # Data loading, field validation, team ratings
 ├── names.rs         # Deterministic team-name resolution
+├── team_ids.rs      # One id per school across feeds (table in team_ids.csv)
 ├── ratings.rs       # Opponent-adjusted ratings (default) and the seed fallback
 ├── elo.rs           # ELO rating calculations
 ├── api.rs           # HTTP clients, caching, and the per-day scoreboard sources

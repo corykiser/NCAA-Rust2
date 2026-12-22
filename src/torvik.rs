@@ -12,6 +12,7 @@
 
 use crate::game_result::GameResult;
 use crate::names;
+use crate::team_ids;
 use chrono::NaiveDate;
 use std::collections::HashSet;
 
@@ -82,9 +83,9 @@ pub fn parse_game_log(csv_text: &str) -> Result<Vec<GameResult>, String> {
             Site::Home => GameResult {
                 game_id: game_id(&row.date, row.team, row.opponent),
                 date: row.date,
-                home_team_id: names::normalize(row.team),
+                home_team_id: team_ids::from_name_or_normalized(row.team),
                 home_team_name: row.team.to_string(),
-                away_team_id: names::normalize(row.opponent),
+                away_team_id: team_ids::from_name_or_normalized(row.opponent),
                 away_team_name: row.opponent.to_string(),
                 home_score: row.team_score,
                 away_score: row.opponent_score,
@@ -106,9 +107,9 @@ pub fn parse_game_log(csv_text: &str) -> Result<Vec<GameResult>, String> {
                 GameResult {
                     game_id: game_id(&row.date, pair[0], pair[1]),
                     date: row.date,
-                    home_team_id: names::normalize(row.team),
+                    home_team_id: team_ids::from_name_or_normalized(row.team),
                     home_team_name: row.team.to_string(),
-                    away_team_id: names::normalize(row.opponent),
+                    away_team_id: team_ids::from_name_or_normalized(row.opponent),
                     away_team_name: row.opponent.to_string(),
                     home_score: row.team_score,
                     away_score: row.opponent_score,

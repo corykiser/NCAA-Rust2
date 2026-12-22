@@ -77,6 +77,8 @@ pub struct ConstrainedBracketBuilder<'a> {
     tournament: &'a TournamentInfo,
     scoring_config: &'a ScoringConfig,
     constraints: Vec<BracketConstraint>,
+    /// Locks already resolved to teams, held alongside `constraints`.
+    base_locks: Vec<TeamLock>,
 }
 
 impl<'a> ConstrainedBracketBuilder<'a> {
@@ -85,7 +87,14 @@ impl<'a> ConstrainedBracketBuilder<'a> {
             tournament,
             scoring_config,
             constraints: Vec::new(),
+            base_locks: Vec::new(),
         }
+    }
+
+    /// Hold these locks as well as the named constraints.
+    pub fn with_locks(mut self, locks: &LockSet) -> Self {
+        self.base_locks.extend_from_slice(&locks.locks);
+        self
     }
 
     pub fn with_constraint(mut self, constraint: BracketConstraint) -> Self {
@@ -104,7 +113,7 @@ impl<'a> ConstrainedBracketBuilder<'a> {
     /// Resolve the constraints to team locks, rejecting names that do not
     /// identify exactly one team and locks that cannot hold together.
     pub fn locks(&self) -> Result<LockSet, String> {
-        let mut locks = Vec::with_capacity(self.constraints.len());
+        let mut locks = self.base_locks.clone();
         for constraint in &self.constraints {
             let team = self
                 .tournament
@@ -148,6 +157,14 @@ impl<'a> ConstrainedBracketBuilder<'a> {
     /// constraint machinery, not bad user input, so it reports loudly rather
     /// than returning a bracket that quietly ignores what was asked for.
     fn verify(&self, bracket: &Bracket) -> Result<(), String> {
+        for lock in &self.base_locks {
+            if bracket.wins_for(lock.team_index) < lock.wins_required {
+                return Err(format!(
+                    "lock not satisfied: {} must win {} game(s)",
+                    self.tournament.teams[lock.team_index as usize].name, lock.wins_required
+                ));
+            }
+        }
         for constraint in &self.constraints {
             let team = self
                 .tournament
@@ -187,6 +204,7 @@ impl BracketPortfolio {
         tournament: &TournamentInfo,
         num_brackets: usize,
         scoring_config: &ScoringConfig,
+        locks: &LockSet,
     ) -> Self {
         let mut portfolio = BracketPortfolio::new();
 
@@ -195,12 +213,19 @@ impl BracketPortfolio {
         let mut ranked_teams: Vec<&RcTeam> = tournament.teams.iter().collect();
         ranked_teams.sort_by(|a, b| b.rating.partial_cmp(&a.rating).unwrap());
 
-        // Generate one bracket per top team
-        for team in ranked_teams.iter().take(num_brackets) {
+        // One bracket per champion, best first, passing over any team that
+        // cannot win it all while the locks hold.
+        for team in ranked_teams {
+            if portfolio.brackets.len() == num_brackets {
+                break;
+            }
             let constraint = BracketConstraint::champion(&team.name);
-
             let builder = ConstrainedBracketBuilder::new(tournament, scoring_config)
+                .with_locks(locks)
                 .with_constraint(constraint.clone());
+            if builder.locks().is_err() {
+                continue;
+            }
 
             match builder.build() {
                 Ok(bracket) => {
@@ -211,6 +236,19 @@ impl BracketPortfolio {
                     eprintln!("Warning: Could not build bracket for {}: {}", team.name, e);
                 }
             }
+        }
+
+        // Every bracket here needs a champion of its own, so locking the
+        // champion leaves room for exactly one.
+        if portfolio.brackets.len() < num_brackets {
+            println!(
+                "NOTE: only {} different champion(s) are possible with these locks, so \
+                 this strategy made {} bracket(s) instead of {}. \
+                 `--portfolio-strategy exact-basis` can vary the rest of the bracket.",
+                portfolio.brackets.len(),
+                portfolio.brackets.len(),
+                num_brackets
+            );
         }
 
         portfolio
@@ -224,16 +262,24 @@ impl BracketPortfolio {
         diversity_weight: f64,
         generations: u32,
         scoring_config: &ScoringConfig,
+        locks: &LockSet,
     ) -> Self {
         let mut portfolio = BracketPortfolio::new();
 
         for i in 0..num_brackets {
             let bracket = if i == 0 {
                 // First bracket: pure optimization
-                optimize_bracket(tournament, generations, scoring_config)
+                optimize_bracket(tournament, generations, scoring_config, locks)
             } else {
                 // Subsequent brackets: optimize with diversity penalty
-                optimize_with_diversity(tournament, &portfolio.brackets, diversity_weight, generations, scoring_config)
+                optimize_with_diversity(
+                    tournament,
+                    &portfolio.brackets,
+                    diversity_weight,
+                    generations,
+                    scoring_config,
+                    locks,
+                )
             };
 
             portfolio.brackets.push(bracket);
@@ -251,6 +297,7 @@ impl BracketPortfolio {
         pool_size: usize,
         steps: usize,
         scoring_config: &ScoringConfig,
+        locks: &LockSet,
     ) -> Self {
         let config = AnnealingConfig {
             steps,
@@ -258,7 +305,7 @@ impl BracketPortfolio {
             ..Default::default()
         };
 
-        anneal::optimize_portfolio(tournament, num_brackets, config, scoring_config)
+        anneal::optimize_portfolio(tournament, num_brackets, config, scoring_config, locks)
     }
 
     /// Calculate statistics about the portfolio
@@ -375,12 +422,18 @@ pub struct PortfolioStats {
 }
 
 /// Optimize a single bracket using genetic algorithm
-fn optimize_bracket(tournament: &TournamentInfo, generations: u32, scoring_config: &ScoringConfig) -> Bracket {
-    let mut bracket = Bracket::new(tournament, Some(scoring_config));
+fn optimize_bracket(
+    tournament: &TournamentInfo,
+    generations: u32,
+    scoring_config: &ScoringConfig,
+    locks: &LockSet,
+) -> Bracket {
+    let repaired = |bracket| locks.repair(bracket, tournament, scoring_config);
+    let mut bracket = repaired(Bracket::new(tournament, Some(scoring_config)));
     let mutation_rate = 1.0 / 63.0 * 3.0;
 
     for _ in 0..generations {
-        let child = bracket.mutate(tournament, mutation_rate, Some(scoring_config));
+        let child = repaired(bracket.mutate(tournament, mutation_rate, Some(scoring_config)));
         if child.expected_value > bracket.expected_value {
             bracket = child;
         }
@@ -396,13 +449,15 @@ fn optimize_with_diversity(
     diversity_weight: f64,
     generations: u32,
     scoring_config: &ScoringConfig,
+    locks: &LockSet,
 ) -> Bracket {
-    let mut best_bracket = Bracket::new(tournament, Some(scoring_config));
+    let repaired = |bracket| locks.repair(bracket, tournament, scoring_config);
+    let mut best_bracket = repaired(Bracket::new(tournament, Some(scoring_config)));
     let mut best_score = fitness_with_diversity(&best_bracket, existing, diversity_weight, scoring_config);
     let mutation_rate = 1.0 / 63.0 * 3.0;
 
     for _ in 0..generations {
-        let child = best_bracket.mutate(tournament, mutation_rate, Some(scoring_config));
+        let child = repaired(best_bracket.mutate(tournament, mutation_rate, Some(scoring_config)));
         let child_score = fitness_with_diversity(&child, existing, diversity_weight, scoring_config);
 
         if child_score > best_score {
@@ -508,6 +563,58 @@ mod constrained_tests {
             let sampled = builder.build().unwrap();
             assert!(sampled.expected_value <= optimal.expected_value + 1e-9);
         }
+    }
+
+    /// `champion`, `diverse` and `annealing` accepted `--lock-team`, printed
+    /// "Locking ...", and returned portfolios that ignored it.
+    #[test]
+    fn every_random_portfolio_strategy_honours_the_locks() {
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let lock = |seed, region: &str, round: AdvancementRound| TeamLock {
+            team_index: t
+                .teams
+                .iter()
+                .find(|x| x.seed == seed && x.region == region)
+                .unwrap()
+                .team_index,
+            wins_required: round.wins_required(),
+        };
+        // Long shots, so that holding is never a coincidence.
+        let locks = LockSet::new(vec![
+            lock(12, "East", AdvancementRound::FinalFour),
+            lock(14, "West", AdvancementRound::Sweet16),
+        ]);
+
+        for (name, portfolio) in [
+            ("champion", BracketPortfolio::generate_champion_stratified(&t, 4, &scoring, &locks)),
+            ("diverse", BracketPortfolio::generate_greedy_diverse(&t, 3, 5.0, 40, &scoring, &locks)),
+            (
+                "annealing",
+                BracketPortfolio::generate_annealing_diverse(&t, 3, 200, 60, &scoring, &locks),
+            ),
+        ] {
+            assert!(portfolio.brackets.len() >= 3, "{}", name);
+            for bracket in &portfolio.brackets {
+                assert_legal(bracket);
+                assert!(locks.is_satisfied(bracket), "{} ignored a lock", name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_champion_leaves_the_champion_strategy_one_bracket() {
+        let t = tournament();
+        let champion = t.teams.iter().find(|x| x.seed == 7).unwrap().team_index;
+        let locks = LockSet::new(vec![TeamLock { team_index: champion, wins_required: 6 }]);
+        let portfolio = BracketPortfolio::generate_champion_stratified(
+            &t,
+            3,
+            &ScoringConfig::default(),
+            &locks,
+        );
+        assert_eq!(portfolio.brackets.len(), 1);
+        assert_eq!(portfolio.brackets[0].winner.team_index, champion);
     }
 
     #[test]

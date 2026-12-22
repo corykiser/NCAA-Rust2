@@ -110,13 +110,24 @@ impl TeamInfo {
     }
 }
 
+/// One of the two schools playing an opening-round game for a bracket slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Contender {
+    pub team_id: String,
+    pub team_name: String,
+}
+
 /// Tournament bracket team with seed and region info (for March Madness)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BracketTeam {
+    /// The school's shared id where the feed gives one — see `crate::team_ids`.
     pub team_id: String,
     pub team_name: String,
     pub seed: i32,
     pub region: String,
+    /// The two schools still playing for this slot, or empty once it is settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contenders: Vec<Contender>,
 }
 
 impl BracketTeam {
@@ -126,7 +137,26 @@ impl BracketTeam {
             team_name,
             seed,
             region,
+            contenders: Vec::new(),
         }
+    }
+
+    /// A slot whose opening-round game has not been played.
+    ///
+    /// It is one entry in the bracket, as it is on a pool's entry form: a pick
+    /// here stands for whichever of the two gets through.
+    pub fn undecided(a: Contender, b: Contender, seed: i32, region: String) -> Self {
+        BracketTeam {
+            team_id: format!("{}|{}", a.team_id, b.team_id),
+            team_name: format!("{}/{}", a.team_name, b.team_name),
+            seed,
+            region,
+            contenders: vec![a, b],
+        }
+    }
+
+    pub fn is_undecided(&self) -> bool {
+        !self.contenders.is_empty()
     }
 }
 

@@ -29,6 +29,7 @@ use std::time::Instant;
 #[path = "../portfolio.rs"] mod portfolio;
 #[path = "../ratings.rs"] mod ratings;
 #[path = "../score.rs"] mod score;
+#[path = "../team_ids.rs"] mod team_ids;
 #[path = "../torvik.rs"] mod torvik;
 #[path = "../tree.rs"] mod tree;
 

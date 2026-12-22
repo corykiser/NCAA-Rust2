@@ -1,5 +1,5 @@
 use crate::bracket::{Bracket, ScoringConfig};
-use crate::ga::MonteCarloScenarios;
+use crate::ga::{LockSet, MonteCarloScenarios};
 use crate::ingest::TournamentInfo;
 use crate::portfolio::BracketPortfolio;
 use rand::Rng;
@@ -38,6 +38,7 @@ pub fn optimize_portfolio(
     num_brackets: usize,
     config: AnnealingConfig,
     scoring_config: &ScoringConfig,
+    locks: &LockSet,
 ) -> BracketPortfolio {
     let mut rng = rand::thread_rng();
 
@@ -47,6 +48,7 @@ pub fn optimize_portfolio(
     // Initialize random portfolio
     let mut current_brackets: Vec<Bracket> = (0..num_brackets)
         .map(|_| Bracket::new(tournament, Some(scoring_config)))
+        .map(|bracket| locks.repair(bracket, tournament, scoring_config))
         .collect();
 
     let mut current_score = pool.score_portfolio_best_ball(&current_brackets, scoring_config);
@@ -68,7 +70,8 @@ pub fn optimize_portfolio(
 
         // Mutate with moderate rate
         let mutation_rate = 3.0 / 63.0;
-        current_brackets[idx] = current_brackets[idx].mutate(tournament, mutation_rate, Some(scoring_config));
+        let mutated = current_brackets[idx].mutate(tournament, mutation_rate, Some(scoring_config));
+        current_brackets[idx] = locks.repair(mutated, tournament, scoring_config);
 
         let new_score = pool.score_portfolio_best_ball(&current_brackets, scoring_config);
 
@@ -130,6 +133,7 @@ pub fn optimize_portfolio_smart(
     num_brackets: usize,
     config: AnnealingConfig,
     scoring_config: &ScoringConfig,
+    locks: &LockSet,
 ) -> BracketPortfolio {
     use crate::ga::TeamRoundMutator;
 
@@ -141,6 +145,7 @@ pub fn optimize_portfolio_smart(
     // Initialize random portfolio
     let mut current_brackets: Vec<Bracket> = (0..num_brackets)
         .map(|_| Bracket::new(tournament, Some(scoring_config)))
+        .map(|bracket| locks.repair(bracket, tournament, scoring_config))
         .collect();
 
     let mut current_score = pool.score_portfolio_best_ball(&current_brackets, scoring_config);
@@ -161,11 +166,12 @@ pub fn optimize_portfolio_smart(
         let original_bracket = current_brackets[idx].clone();
 
         // Use smart mutation (80% of time) or bit-flip (20%)
-        current_brackets[idx] = if rng.gen::<f64>() < 0.8 {
+        let mutated = if rng.gen::<f64>() < 0.8 {
             TeamRoundMutator::mutate(&current_brackets[idx], tournament, scoring_config)
         } else {
             current_brackets[idx].mutate(tournament, 3.0 / 63.0, Some(scoring_config))
         };
+        current_brackets[idx] = locks.repair(mutated, tournament, scoring_config);
 
         let new_score = pool.score_portfolio_best_ball(&current_brackets, scoring_config);
 

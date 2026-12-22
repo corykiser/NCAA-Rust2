@@ -17,6 +17,7 @@ mod pool;
 mod portfolio;
 mod ratings;
 mod score;
+mod team_ids;
 mod torvik;
 mod tree;
 
@@ -102,12 +103,13 @@ struct Args {
     #[arg(short, long, value_enum, default_value = "torvik")]
     source: DataSourceArg,
 
-    /// Season to analyze (e.g., 2024-2025)
-    #[arg(long, default_value_t = api::current_season())]
-    season: String,
+    /// Season to rate teams on (e.g., 2024-2025). Defaults to the season of
+    /// --tournament-year, or the current one
+    #[arg(long)]
+    season: Option<String>,
 
-    /// Tournament year (e.g., 2024 for March Madness 2024)
-    /// Used to fetch bracket teams with seeds and regions
+    /// Tournament to fill in (e.g., 2024 for March Madness 2024). Defaults to
+    /// the one that ends the season
     #[arg(short, long)]
     tournament_year: Option<i32>,
 
@@ -116,8 +118,13 @@ struct Args {
     #[arg(long)]
     bracket_file: Option<String>,
 
+    /// Use the 2024 field as a stand-in, to try the tool out before this year's
+    /// bracket is announced
+    #[arg(long, conflicts_with_all = ["bracket_file", "tournament_year"])]
+    sample_bracket: bool,
+
     /// Path to the frozen FiveThirtyEight CSV (only used with --source csv)
-    #[arg(long, default_value = "fivethirtyeight_ncaa_forecasts.csv")]
+    #[arg(long, default_value = BUNDLED_CSV)]
     csv_path: String,
 
     /// Cache directory for API data
@@ -317,10 +324,11 @@ fn run() -> Result<(), String> {
     }
     app_config.ga.generations = args.generations as usize;
 
+    let (season, year) = season_from_args(&args)?;
     let scoring_config = scoring_from_args(&args, &app_config)?;
     print_scoring(&scoring_config);
 
-    let tournamentinfo = match load_tournament(&args)? {
+    let tournamentinfo = match load_tournament(&args, &season, year)? {
         Some(t) => t,
         None => return Ok(()), // --elo-only
     };
@@ -450,7 +458,11 @@ fn print_scoring(scoring_config: &ScoringConfig) {
 }
 
 /// Load the tournament field, or `None` if `--elo-only` handled the run.
-fn load_tournament(args: &Args) -> Result<Option<ingest::TournamentInfo>, String> {
+fn load_tournament(
+    args: &Args,
+    season: &str,
+    year: i32,
+) -> Result<Option<ingest::TournamentInfo>, String> {
     match args.source {
         DataSourceArg::Csv => {
             println!("Loading data from CSV file: {}", args.csv_path);
@@ -470,21 +482,37 @@ fn load_tournament(args: &Args) -> Result<Option<ingest::TournamentInfo>, String
             };
 
             println!("Source: {:?}", source);
-            println!("Season: {}", args.season);
+            println!("Season: {}", season);
             println!();
 
             let client = api::ApiClient::new(source, &args.cache_dir, args.allow_partial_data);
-            let fitted = fit_ratings(args, &client)?;
+            // The bracket comes first: without one there is nothing to rate
+            // teams for, and a day-by-day source takes minutes to say so.
+            let field = if args.elo_only {
+                None
+            } else {
+                Some(load_bracket_teams(args, year, |year| {
+                    client.fetch_tournament_bracket(year)
+                })?)
+            };
+            let fitted = fit_ratings(args, season, &client)?;
             fitted.print_top_teams(args.show_top);
 
-            if args.elo_only {
+            let Some(field) = field else {
                 println!();
                 println!("Ratings-only mode: Skipping bracket optimization.");
                 return Ok(None);
+            };
+            announce_undecided(&field);
+            if args.ratings != RatingModel::Seed && tournament_is_over(year) {
+                println!();
+                println!(
+                    "NOTE: the {} tournament has been played, and its games are part of the \n\
+                     \x20     season these ratings come from. The bracket below has seen the \n\
+                     \x20     results; it is not what you would have been given beforehand.",
+                    year
+                );
             }
-
-            println!();
-            let field = load_bracket_teams(args, &client)?;
 
             let rated = ingest::TournamentInfo::from_rating_source_with_layout(
                 &fitted.source(),
@@ -565,7 +593,11 @@ fn announce_fallback(why: &str) {
 
 /// Fit whichever rating model was asked for, falling back to seeds if it cannot
 /// be produced.
-fn fit_ratings(args: &Args, client: &api::ApiClient) -> Result<FittedRatings, String> {
+fn fit_ratings(
+    args: &Args,
+    season: &str,
+    client: &api::ApiClient,
+) -> Result<FittedRatings, String> {
     // Seeds need no game log at all, which is the whole point of the mode: it is
     // the one that still works when every free feed is down.
     if args.ratings == RatingModel::Seed {
@@ -578,7 +610,7 @@ fn fit_ratings(args: &Args, client: &api::ApiClient) -> Result<FittedRatings, St
     // team at the default 1500 rating. Every matchup then became a coin flip and
     // the optimizer produced confident-looking output from pure noise,
     // indistinguishable from a real run. Seeds are the honest answer instead.
-    let mut games = match client.fetch_season(&args.season) {
+    let mut games = match client.fetch_season(season) {
         Ok(games) => games,
         Err(e) => {
             announce_fallback(&format!(
@@ -593,7 +625,7 @@ fn fit_ratings(args: &Args, client: &api::ApiClient) -> Result<FittedRatings, St
     if games.iter().filter(|g| g.is_completed).count() == 0 && !args.allow_partial_data {
         announce_fallback(&format!(
             "no completed games found for season {}. Check the season string.",
-            args.season
+            season
         ));
         return Ok(FittedRatings::Seed);
     }
@@ -615,8 +647,8 @@ fn fit_ratings(args: &Args, client: &api::ApiClient) -> Result<FittedRatings, St
                     );
                     // Nine seasons put the home edge between 2.4 and 3.6 points.
                     // A fitted edge far outside that says the feed's site flags
-                    // are wrong, not that the sport changed — the NCAA and ESPN
-                    // scoreboards do not mark neutral-site games at all, so every
+                    // are wrong, not that the sport changed — the NCAA
+                    // scoreboard does not mark neutral-site games at all, so every
                     // neutral game there is scored as a home game and drags the
                     // estimate down. Worth saying out loud; not worth refusing.
                     if (fit.home_edge - ratings::DEFAULT_HOME_EDGE).abs() > 1.5 {
@@ -637,7 +669,7 @@ fn fit_ratings(args: &Args, client: &api::ApiClient) -> Result<FittedRatings, St
         }
         RatingModel::Elo => {
             println!("Calculating ELO ratings from {} games...", games.len());
-            let mut elo_system = elo::EloSystem::new(args.season.clone());
+            let mut elo_system = elo::EloSystem::new(season.to_string());
             elo_system.process_games(&mut games);
             if elo_system.games_processed == 0 {
                 announce_fallback("ELO processed no games.");
@@ -657,57 +689,146 @@ fn default_region_layout() -> [String; 4] {
 
 fn load_bracket_teams(
     args: &Args,
-    client: &api::ApiClient,
+    year: i32,
+    fetch: impl FnOnce(i32) -> Result<ncaa_bracket::BracketField, String>,
 ) -> Result<ncaa_bracket::BracketField, String> {
-    if let Some(ref bracket_path) = args.bracket_file {
-        println!("Loading bracket from file: {}", bracket_path);
-        let teams = api::load_bracket_from_file(bracket_path)?;
-        println!("Loaded {} teams from bracket file", teams.len());
-        // A bracket file carries no Final Four pairing, so the regions are
-        // paired in the order they are listed.
+    if args.sample_bracket {
+        println!("{}", "!".repeat(72));
+        println!("SAMPLE BRACKET: the 2024 field, for trying the tool out.");
+        println!("  Do not enter this in a pool; these are not the {} teams.", year);
+        println!("{}", "!".repeat(72));
         return Ok(ncaa_bracket::BracketField {
-            teams,
+            teams: ingest::TournamentInfo::sample_bracket_teams(),
             region_layout: default_region_layout(),
         });
     }
 
-    // An explicit --tournament-year is a request for that specific bracket, so
-    // failing to get it is an error. A year merely derived from the season is a
-    // guess, and falling back to the sample field is reasonable there.
-    if let Some(year) = args.tournament_year {
-        println!("Fetching {} tournament bracket...", year);
-        return client.fetch_tournament_bracket(year);
+    if let Some(ref bracket_path) = args.bracket_file {
+        println!("Loading bracket from file: {}", bracket_path);
+        let file = api::load_bracket_from_file(bracket_path)?;
+        if let Some(file_year) = file.tournament_year.filter(|&y| y != year) {
+            return Err(format!(
+                "{} is the {} bracket, but this run is for {}. Add `--tournament-year {}`.",
+                bracket_path, file_year, year, file_year
+            ));
+        }
+        println!("Loaded {} teams from bracket file", file.teams.len());
+        return Ok(ncaa_bracket::BracketField {
+            teams: file.teams,
+            // A hand-written file carries no Final Four pairing, so the regions
+            // are paired in the order they are listed.
+            region_layout: file.region_layout.unwrap_or_else(default_region_layout),
+        });
     }
 
-    let derived_year = args
-        .season
-        .split('-')
-        .nth(1)
-        .and_then(|y| y.parse::<i32>().ok());
+    // There used to be a third answer here: when the year was only derived from
+    // the season, a missing bracket was replaced by the 2024 field after a
+    // one-line note, and the run went on to print an "optimal" bracket of teams
+    // that were not in the tournament. That is every run before Selection
+    // Sunday.
+    fetch(year).map_err(|e| {
+        format!(
+            "no {year} bracket to fill in: {e}\n\n\
+             The field is announced on Selection Sunday, in mid-March. Until then:\n  \
+             --elo-only               rank this season's teams\n  \
+             --tournament-year {last}   run last year's tournament\n  \
+             --sample-bracket         try the tool on a sample field\n  \
+             --bracket-file <path>    supply a field yourself",
+            last = year - 1
+        )
+    })
+}
 
-    match derived_year {
-        Some(year) => {
-            println!("Fetching {} tournament bracket (derived from season)...", year);
-            match client.fetch_tournament_bracket(year) {
-                Ok(field) => Ok(field),
-                Err(e) => {
-                    eprintln!("Note: {}", e);
-                    println!("Using sample bracket teams");
-                    Ok(ncaa_bracket::BracketField {
-                        teams: ingest::TournamentInfo::sample_bracket_teams(),
-                        region_layout: default_region_layout(),
-                    })
-                }
-            }
-        }
-        None => {
-            println!("Using sample bracket teams");
-            Ok(ncaa_bracket::BracketField {
-                teams: ingest::TournamentInfo::sample_bracket_teams(),
-                region_layout: default_region_layout(),
-            })
+/// Whether the title game of `year` has been played, which is in early April.
+fn tournament_is_over(year: i32) -> bool {
+    let today = chrono::Local::now().date_naive();
+    chrono::NaiveDate::from_ymd_opt(year, 4, 10).is_some_and(|end| today > end)
+}
+
+/// Say which slots two schools are still playing for.
+fn announce_undecided(field: &ncaa_bracket::BracketField) {
+    let undecided: Vec<&game_result::BracketTeam> = field.undecided().collect();
+    if undecided.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "{} slot(s) are waiting on an opening-round game:",
+        undecided.len()
+    );
+    for slot in undecided {
+        println!("  {} {} ({})", slot.seed, slot.team_name, slot.region);
+    }
+    println!(
+        "  Each is rated as a weighted mix of its two schools, and picking one\n\
+         \x20 means picking whichever gets through. Rerun once those games are\n\
+         \x20 played for a sharper answer."
+    );
+}
+
+/// The season to rate teams on and the year of the tournament to fill in.
+///
+/// They are one choice, not two: the 2026 tournament is played by teams whose
+/// season was 2025-2026. `--tournament-year` used to leave the season at its
+/// default, so asking for the 2026 bracket in December 2026 filled it in with
+/// ratings from the season after it.
+fn resolve_season(
+    season: Option<&str>,
+    tournament_year: Option<i32>,
+    fallback: &str,
+) -> Result<(String, i32), String> {
+    let end_year = |season: &str| -> Result<i32, String> {
+        season
+            .split_once('-')
+            .and_then(|(start, end)| Some((start.parse::<i32>().ok()?, end.parse::<i32>().ok()?)))
+            .filter(|(start, end)| *start >= 1000 && *end == start + 1)
+            .map(|(_, end)| end)
+            .ok_or_else(|| format!("invalid season '{}', expected e.g. 2025-2026", season))
+    };
+
+    match (season, tournament_year) {
+        (Some(season), Some(year)) if end_year(season)? != year => Err(format!(
+            "--season {} and --tournament-year {} are different seasons; the {} \
+             tournament ends the {}-{} season. Leave --season out to have it follow \
+             the tournament year.",
+            season,
+            year,
+            year,
+            year - 1,
+            year
+        )),
+        (None, Some(year)) => Ok((format!("{}-{}", year - 1, year), year)),
+        (season, _) => {
+            let season = season.unwrap_or(fallback);
+            Ok((season.to_string(), end_year(season)?))
         }
     }
+}
+
+/// The bundled CSV is the 2023 tournament, whatever else is asked for.
+const BUNDLED_CSV: &str = "fivethirtyeight_ncaa_forecasts.csv";
+const BUNDLED_CSV_SEASON: &str = "2022-2023";
+
+fn season_from_args(args: &Args) -> Result<(String, i32), String> {
+    let from_csv = matches!(args.source, DataSourceArg::Csv);
+    let current = api::current_season();
+    let fallback = if from_csv { BUNDLED_CSV_SEASON } else { current.as_str() };
+    let (season, year) = resolve_season(args.season.as_deref(), args.tournament_year, fallback)?;
+
+    if from_csv && args.csv_path == BUNDLED_CSV && season != BUNDLED_CSV_SEASON {
+        return Err(format!(
+            "--source csv is the 2023 tournament and cannot be used for {}.",
+            year
+        ));
+    }
+    if let Some(picks) = args.fetch_picks.filter(|&picks| picks != year) {
+        return Err(format!(
+            "--fetch-picks {} is the public's picks for a different tournament: this \
+             run is for {}. Use `--fetch-picks {}`, or add `--tournament-year {}`.",
+            picks, year, year, picks
+        ));
+    }
+    Ok((season, year))
 }
 
 /// Parse team lock constraints from CLI arguments.
@@ -1103,7 +1224,7 @@ fn run_portfolio_mode(
         }
         PortfolioStrategy::Champion => {
             let portfolio =
-                BracketPortfolio::generate_champion_stratified(tournamentinfo, num_brackets, scoring_config);
+                BracketPortfolio::generate_champion_stratified(tournamentinfo, num_brackets, scoring_config, locks);
             portfolio.print_summary_with_config(Some(scoring_config));
             portfolio.print_pairwise_distances(scoring_config);
             portfolio.brackets
@@ -1116,6 +1237,7 @@ fn run_portfolio_mode(
                 diversity_weight,
                 generations,
                 scoring_config,
+                locks,
             );
             portfolio.print_summary_with_config(Some(scoring_config));
             portfolio.print_pairwise_distances(scoring_config);
@@ -1135,6 +1257,7 @@ fn run_portfolio_mode(
                 app_config.simulation.pool_size,
                 anneal_steps,
                 scoring_config,
+                locks,
             );
             portfolio.print_summary_with_config(Some(scoring_config));
             portfolio.brackets
@@ -1199,5 +1322,61 @@ fn run_portfolio_mode(
     for (i, b) in brackets.iter().enumerate() {
         println!("\n=== Bracket {} ===", i + 1);
         b.pretty_print();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Args {
+        Args::try_parse_from(std::iter::once("ncaa").chain(line.split_whitespace()))
+            .unwrap_or_else(|e| panic!("{}: {}", line, e))
+    }
+
+    #[test]
+    fn the_season_follows_the_tournament_year() {
+        let resolve = |season, year| resolve_season(season, year, "2026-2027");
+        assert_eq!(resolve(None, Some(2026)).unwrap(), ("2025-2026".into(), 2026));
+        assert_eq!(resolve(Some("2023-2024"), None).unwrap(), ("2023-2024".into(), 2024));
+        assert_eq!(resolve(None, None).unwrap(), ("2026-2027".into(), 2027));
+        assert!(resolve(Some("2025-2026"), Some(2026)).is_ok());
+
+        let err = resolve(Some("2026-2027"), Some(2026)).unwrap_err();
+        assert!(err.contains("2025-2026"), "{}", err);
+        for bad in ["2026", "2026-27", "2025-2027", "last-year", "1-2"] {
+            assert!(resolve(Some(bad), None).is_err(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn public_picks_must_be_for_the_same_tournament() {
+        let err = season_from_args(&args("--season 2026-2027 --fetch-picks 2024")).unwrap_err();
+        assert!(err.contains("--fetch-picks 2027"), "{}", err);
+        assert!(season_from_args(&args("--tournament-year 2024 --fetch-picks 2024")).is_ok());
+    }
+
+    #[test]
+    fn the_bundled_csv_is_only_ever_2023() {
+        assert_eq!(season_from_args(&args("--source csv")).unwrap().1, 2023);
+        assert!(season_from_args(&args("--source csv --fetch-picks 2023")).is_ok());
+        assert!(season_from_args(&args("--source csv --tournament-year 2026")).is_err());
+    }
+
+    /// No published bracket has to stop the run, not swap in another year's
+    /// teams — which is what every run before Selection Sunday did.
+    #[test]
+    fn a_missing_bracket_is_an_error_unless_the_sample_is_asked_for() {
+        let unpublished = |_| Err("the 2027 field has 0 teams".to_string());
+        let err = load_bracket_teams(&args(""), 2027, unpublished).unwrap_err();
+        assert!(err.contains("the 2027 field has 0 teams"), "{}", err);
+        assert!(err.contains("--sample-bracket"), "{}", err);
+
+        let sample = load_bracket_teams(&args("--sample-bracket"), 2027, unpublished).unwrap();
+        assert_eq!(sample.teams.len(), 64);
+        // Every sample team has to be one the ratings can find.
+        for team in &sample.teams {
+            assert!(team_ids::from_name(&team.team_name).is_some(), "{}", team.team_name);
+        }
     }
 }

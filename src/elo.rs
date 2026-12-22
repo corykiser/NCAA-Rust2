@@ -3,6 +3,7 @@
 
 use crate::game_result::GameResult;
 use crate::names;
+use crate::team_ids;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -261,21 +262,30 @@ impl EloSystem {
         (SCALE_ANCHOR_538 + (elo - SCALE_ANCHOR_ELO) / ELO_PER_538_POINT) as f32
     }
 
-    /// Find a rated team by name.
+    /// Find a rated team by id, or by exact name if it has no usable id.
     ///
     /// This used to be a `.contains()` scan over `self.ratings.values()`. Two
     /// problems: "Texas" matched "Texas A&M" and "Texas Tech" as readily as
     /// "Texas", and `HashMap` iteration order is unspecified, so which one it
-    /// returned varied between runs of the same binary. Resolution now goes
-    /// through `names::resolve`, which prefers exact matches and reports an
-    /// error instead of picking arbitrarily among equally good candidates.
-    pub fn find_team_by_name(&self, name: &str) -> Result<&EloRating, names::NameError> {
+    /// returned varied between runs of the same binary. The same rule as
+    /// [`crate::ratings::RidgeRatings::points_for_team`]: ids first, exact names
+    /// second, resemblance never.
+    pub fn find_team(&self, id: &str, name: &str) -> Result<&EloRating, names::NameError> {
+        let by_name = team_ids::from_name(name);
+        if let Some(rated) = team_ids::is_canonical(id)
+            .then(|| self.ratings.get(id))
+            .flatten()
+            .or_else(|| by_name.and_then(|id| self.ratings.get(&id)))
+        {
+            return Ok(rated);
+        }
+
         let mut rated: Vec<&EloRating> = self.ratings.values().collect();
         // Deterministic order in, deterministic error messages out.
         rated.sort_by(|a, b| a.team_id.cmp(&b.team_id));
 
         let candidates: Vec<String> = rated.iter().map(|r| r.team_name.clone()).collect();
-        names::resolve(name, &candidates).map(|i| rated[i])
+        names::resolve_exact(name, &candidates).map(|i| rated[i])
     }
 }
 

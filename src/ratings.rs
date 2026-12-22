@@ -27,6 +27,7 @@
 use crate::elo::ELO_PER_538_POINT;
 use crate::game_result::GameResult;
 use crate::names;
+use crate::team_ids;
 use std::collections::BTreeMap;
 
 /// Points of scoring margin per unit of logit: `P(win) = logistic(margin / 7.109)`.
@@ -100,11 +101,9 @@ pub fn seed_rating_538(seed: i32) -> Result<f32, String> {
 /// Ratings for every team that appeared in a season's game log.
 #[derive(Debug, Clone)]
 pub struct RidgeRatings {
-    /// Display names, sorted, parallel to `points`.
-    ///
-    /// Held as a prepared pair rather than rebuilt per lookup: resolving all 64
-    /// bracket entries against a `HashMap` of ~360 teams otherwise clones and
-    /// re-sorts the candidate list 64 times over.
+    /// Team ids, sorted, parallel to `names` and `points`.
+    ids: Vec<String>,
+    /// Display names.
     names: Vec<String>,
     points: Vec<f64>,
     /// Fitted home-court edge, in points.
@@ -117,14 +116,30 @@ impl RidgeRatings {
         self.names.len()
     }
 
-    /// Points above an average Division I team, by team id.
+    /// Points above an average Division I team, by exact name.
+    #[cfg(test)]
     pub fn points_for_name(&self, name: &str) -> Result<f64, names::NameError> {
-        names::resolve(name, &self.names).map(|i| self.points[i])
+        self.points_for_team("", name)
+    }
+
+    /// Points above an average Division I team.
+    ///
+    /// By id where there is one, because the bracket and the game log rarely
+    /// spell a school the same way; by exact name for a school the id table does
+    /// not list. Never by resemblance — see [`crate::team_ids`].
+    pub fn points_for_team(&self, id: &str, name: &str) -> Result<f64, names::NameError> {
+        let by_id = |id: &str| self.ids.binary_search_by(|probe| probe.as_str().cmp(id)).ok();
+        team_ids::is_canonical(id)
+            .then(|| by_id(id))
+            .flatten()
+            .or_else(|| team_ids::from_name(name).and_then(|id| by_id(&id)))
+            .map_or_else(|| names::resolve_exact(name, &self.names), Ok)
+            .map(|i| self.points[i])
     }
 
     /// The same rating on the 538 scale.
-    pub fn rating_538_for_name(&self, name: &str) -> Result<f32, names::NameError> {
-        self.points_for_name(name).map(points_to_538)
+    pub fn rating_538_for_team(&self, id: &str, name: &str) -> Result<f32, names::NameError> {
+        self.points_for_team(id, name).map(points_to_538)
     }
 
     /// The strongest `n` teams, for reporting.
@@ -190,9 +205,11 @@ pub fn fit(games: &[GameResult], lambda: f64) -> Result<RidgeRatings, String> {
     }
 
     let mut index: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut ids: Vec<&str> = Vec::with_capacity(n);
     let mut display: Vec<&str> = Vec::with_capacity(n);
     for (i, (id, name)) in by_id.iter().enumerate() {
         index.insert(id, i);
+        ids.push(id);
         display.push(name);
     }
 
@@ -247,6 +264,7 @@ pub fn fit(games: &[GameResult], lambda: f64) -> Result<RidgeRatings, String> {
     }
 
     Ok(RidgeRatings {
+        ids: ids.into_iter().map(str::to_string).collect(),
         names: display.into_iter().map(str::to_string).collect(),
         points,
         home_edge: solution[home],
@@ -488,6 +506,30 @@ mod tests {
             p(eight, nine)
         );
         assert!(seed_rating_538(0).is_err() && seed_rating_538(17).is_err());
+    }
+
+    /// The 2026 field against the NCAA scoreboard, in miniature. The bracket
+    /// says "South Florida", the scoreboard says "South Fla.", and the scoreboard
+    /// also has a "Florida" — whose rating the 11-seed used to be given.
+    #[test]
+    fn a_school_spelled_two_ways_is_joined_on_its_id_not_its_nearest_name() {
+        let id = |slug| team_ids::from_slug(slug).unwrap();
+        let mut games: Vec<GameResult> = Vec::new();
+        for d in 1..=10 {
+            let mut g = game(d, "Florida", "South Fla.", 90, 60, true);
+            g.home_team_id = id("florida");
+            g.away_team_id = id("south-fla");
+            games.push(g);
+        }
+        let r = fit(&games, RIDGE_LAMBDA).expect("fits");
+        let florida = r.points_for_team(&id("florida"), "Florida").unwrap();
+        let south = r.points_for_team(&id("south-fla"), "South Florida").unwrap();
+        assert!(florida - south > 25.0, "{} vs {}", florida, south);
+
+        // A bracket file carries no NCAA id, but the name is in the table.
+        assert_eq!(r.points_for_name("South Florida").unwrap(), south);
+        // A school with no rated games is missing, not its nearest neighbour.
+        assert!(r.points_for_team(&id("fla-atlantic"), "Florida Atlantic").is_err());
     }
 
     /// An empty or single-team log is an error, not a field of average teams.
