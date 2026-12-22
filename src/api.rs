@@ -3,12 +3,13 @@
 
 use crate::game_result::{BracketTeam, GameCache, GameResult, TeamInfo};
 use crate::ncaa_bracket::{self, BracketField};
+use crate::poll::{self, PreseasonPoll};
 use crate::team_ids;
 use crate::torvik;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -492,9 +493,16 @@ impl ApiClient {
         let start_year: i32 = parts[0].parse().map_err(|_| "Invalid start year")?;
         let end_year: i32 = parts[1].parse().map_err(|_| "Invalid end year")?;
 
-        self.season_games(season, end_year, || match self.source {
+        let games = self.season_games(season, end_year, || match self.source {
             DataSource::Torvik => self.fetch_season_torvik(season, end_year).map(|g| (g, true)),
             _ => self.fetch_season_by_day(season, start_year, end_year),
+        })?;
+
+        // The cache keeps what the feed sent; this is a reading of it.
+        Ok(match self.source {
+            // Torvik's log has no one else in it.
+            DataSource::Torvik => games,
+            DataSource::ESPN | DataSource::NCAA => division_one_only(games),
         })
     }
 
@@ -762,6 +770,36 @@ impl ApiClient {
         }
     }
 
+    /// The AP poll from before a season began.
+    ///
+    /// `year` is the year the season ends. Neither the poll nor its place in
+    /// history changes once it is out, so one copy is good forever.
+    pub fn preseason_poll(&self, year: i32) -> Result<PreseasonPoll, String> {
+        self.poll(year, || {
+            println!("Fetching the {} preseason AP poll from ESPN...", year);
+            poll::parse(&self.get_json(&poll::url(year))?, year)
+        })
+    }
+
+    fn poll(
+        &self,
+        year: i32,
+        fetch: impl FnOnce() -> Result<PreseasonPoll, String>,
+    ) -> Result<PreseasonPoll, String> {
+        let path = format!("{}/poll_{}.json", self.cache_dir, year);
+        let cached = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<PreseasonPoll>(&text).ok());
+        if let Some(poll) = cached.filter(|poll| poll.year == year) {
+            return Ok(poll);
+        }
+
+        let poll = fetch()?;
+        let json = serde_json::to_string_pretty(&poll).map_err(|e| e.to_string())?;
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+        Ok(poll)
+    }
+
     /// Load cached bracket from file
     fn load_bracket_cache(&self, path: &str) -> Option<BracketCache> {
         if Path::new(path).exists() {
@@ -779,6 +817,80 @@ impl ApiClient {
         fs::write(path, json).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Drop the games a Division I school played against anyone else.
+///
+/// The scoreboards list them and BartTorvik's log, which the rating model was
+/// measured on, does not. They are not harmless. A visitor's own strength is a
+/// guess from one or two games, and the guess, pulled toward average, is far too
+/// kind, so a fifty-point win over a Division III school reads as one over a poor
+/// Division I school and flatters whoever scheduled it. That moved the 2026
+/// field's win probabilities by 2.6 points on average and 14.3 at worst.
+/// It also put ESPN's fitted home edge at 8.4 points in December, where it is
+/// 3.7 without them.
+///
+/// The id table decides who is in Division I, but it is one season's list, and a
+/// school that has joined or left since is not in it. Such a school still shows
+/// itself: it plays a full schedule and hosts part of it. The outsiders on these
+/// scoreboards are visitors, there for a game or two — or, for the few that play
+/// ten or more, never at home. In seventeen seasons the two tests together kept
+/// every such school with a full schedule and none of the outsiders.
+fn division_one_only(games: Vec<GameResult>) -> Vec<GameResult> {
+    // Sorted, so the lines printed below come out in the same order every run.
+    let mut schedules: BTreeMap<&str, (&str, usize, usize)> = BTreeMap::new();
+    for game in &games {
+        let hosted = usize::from(!game.is_neutral_site);
+        for (id, name, at_home) in [
+            (&game.home_team_id, &game.home_team_name, hosted),
+            (&game.away_team_id, &game.away_team_name, 0),
+        ] {
+            let (_, played, home) = schedules.entry(id).or_insert((name, 0, 0));
+            *played += 1;
+            *home += at_home;
+        }
+    }
+
+    let mut listed: Vec<usize> = schedules
+        .iter()
+        .filter(|(id, _)| team_ids::is_listed(id))
+        .map(|(_, &(_, played, _))| played)
+        .collect();
+    listed.sort_unstable();
+    // Nothing recognizable to compare against, so nothing to go on.
+    let Some(&typical) = listed.get(listed.len() / 2) else {
+        return games;
+    };
+
+    let mut outsiders: HashSet<String> = HashSet::new();
+    for (&id, &(name, played, home)) in &schedules {
+        if team_ids::is_listed(id) {
+            continue;
+        }
+        if 2 * played >= typical && 4 * home >= played {
+            println!(
+                "NOTE: {} is not in team_ids.csv, but has a Division I schedule \
+                 ({} games, {} at home), so it is rated like any other school.",
+                name, played, home
+            );
+        } else {
+            outsiders.insert(id.to_string());
+        }
+    }
+
+    let total = games.len();
+    let kept: Vec<GameResult> = games
+        .into_iter()
+        .filter(|g| !outsiders.contains(&g.home_team_id) && !outsiders.contains(&g.away_team_id))
+        .collect();
+    if kept.len() < total {
+        println!(
+            "Leaving out {} games against {} schools outside Division I.",
+            total - kept.len(),
+            outsiders.len()
+        );
+    }
+    kept
 }
 
 /// A bracket read from a local file. Only one this program cached says which
@@ -1108,6 +1220,75 @@ mod tests {
         let parsed = parse_ncaa_game(&game, date).unwrap();
         assert_eq!(parsed.home_team_id, "ncaa:south-fla");
         assert_eq!(parsed.away_team_id, "ncaa:florida", "no slug, so by exact name");
+    }
+
+    /// `played` games for `id`, `hosted` of them at home, all against Duke.
+    fn schedule(id: &str, played: u32, hosted: u32) -> Vec<GameResult> {
+        (0..played)
+            .map(|i| {
+                let mut game = games(70 + i).remove(0);
+                game.away_team_id = id.into();
+                game.away_team_name = id.into();
+                if i < hosted {
+                    std::mem::swap(&mut game.home_team_id, &mut game.away_team_id);
+                    std::mem::swap(&mut game.home_team_name, &mut game.away_team_name);
+                }
+                game
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_schools_with_a_division_one_schedule_are_rated() {
+        let mut season = Vec::new();
+        for listed in ["ncaa:iowa", "ncaa:kansas", "ncaa:south-fla"] {
+            season.extend(schedule(listed, 30, 14));
+        }
+        // Not in the table, because it left Division I after 2026.
+        season.extend(schedule("ncaa:st-francis-pa-of-old", 28, 11));
+        // A visitor; one that visits all winter; and one that hosted its one game.
+        season.extend(schedule("ncaa:nobel", 2, 0));
+        season.extend(schedule("ncaa:virginia-lynchburg", 20, 0));
+        season.extend(schedule("espn:2099", 1, 1));
+
+        let kept = division_one_only(season);
+        assert_eq!(kept.len(), 3 * 30 + 28);
+        let outsiders = ["ncaa:nobel", "ncaa:virginia-lynchburg", "espn:2099"];
+        assert!(kept.iter().all(|g| {
+            !outsiders.contains(&g.home_team_id.as_str())
+                && !outsiders.contains(&g.away_team_id.as_str())
+        }));
+    }
+
+    /// The scoreboards are filtered on the way out of the cache, so a season
+    /// saved before this existed is read correctly too.
+    #[test]
+    fn a_scoreboard_season_comes_back_without_its_outsiders() {
+        let mut season = schedule("ncaa:iowa", 30, 14);
+        season.extend(schedule("ncaa:nobel", 1, 0));
+        for (source, expected) in [
+            (DataSource::NCAA, 30),
+            (DataSource::ESPN, 30),
+            (DataSource::Torvik, 31), // everyone in it is in Division I
+        ] {
+            let client = client(source, "outsiders");
+            let path = format!("{}/games_{}_{}.json", client.cache_dir, source.key(), SEASON);
+            client.save_cache(&path, SEASON, &season).unwrap();
+            assert_eq!(client.fetch_season(SEASON).unwrap().len(), expected, "{:?}", source);
+        }
+    }
+
+    #[test]
+    fn a_preseason_poll_is_fetched_once_and_a_failure_is_not_remembered() {
+        let client = client(DataSource::Torvik, "poll");
+        let poll = PreseasonPoll {
+            year: 2099,
+            ranked: vec![poll::RankedTeam { team_id: "ncaa:duke".into(), rank: 1 }],
+        };
+        assert!(client.poll(2099, || Err("HTTP 404".into())).is_err());
+        assert_eq!(client.poll(2099, || Ok(poll.clone())).unwrap(), poll);
+        assert_eq!(client.poll(2099, || panic!("it cannot change")).unwrap(), poll);
+        assert!(client.poll(2100, || Err("a different season".into())).is_err());
     }
 
     #[test]

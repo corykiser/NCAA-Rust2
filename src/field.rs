@@ -24,8 +24,10 @@ use crate::advancement::AdvancementModel;
 use crate::ingest::TournamentInfo;
 use crate::names;
 use crate::picks::Picks;
+use crate::score::{Competition, ScenarioPool};
 use crate::tree::{NUM_ROUNDS, NUM_TEAMS, ROUND_GAMES, ROUND_OF, ROUND_START};
-use rand::Rng;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -54,6 +56,9 @@ pub struct PickPopularityFile {
     pub source: String,
     #[serde(default)]
     pub sample_size: Option<u64>,
+    /// Entries had closed when this was fetched, so it can never change.
+    #[serde(default)]
+    pub locked: bool,
     pub teams: Vec<TeamPicks>,
 }
 
@@ -91,6 +96,24 @@ impl PickPopularity {
                     entry.name,
                     NUM_ROUNDS,
                     entry.reach.len()
+                ));
+            }
+        }
+
+        // Every bracket picks exactly 32 teams to win a game, 16 to win two and
+        // so on, so the shares have a known total. A round that misses it is
+        // incomplete, and the sampler would quietly read the gaps as a public
+        // that picks at random.
+        for round in 0..NUM_ROUNDS {
+            let total: f64 = file.teams.iter().map(|t| t.reach[round]).sum();
+            let expected = ROUND_GAMES[round] as f64;
+            if !((total - expected).abs() <= 0.05 * expected) {
+                return Err(format!(
+                    "the round {} pick rates add up to {:.2} teams per bracket, not {}: \
+                     they are incomplete, or not shares between 0 and 1",
+                    round + 1,
+                    total,
+                    ROUND_GAMES[round]
                 ));
             }
         }
@@ -200,6 +223,25 @@ impl PickPopularity {
             let qa = self.advance_rate(round, a);
             let qb = self.advance_rate(round, b);
             qa / (qa + qb)
+        })
+    }
+
+    /// `opponents` public entries for every tournament in `pool`, drawn anew
+    /// every few tournaments and `replicates` times over. The same `seed` gives
+    /// the same opponents.
+    pub fn competition(
+        &self,
+        tournament: &TournamentInfo,
+        pool: &ScenarioPool,
+        replicates: usize,
+        opponents: usize,
+        seed: u64,
+    ) -> Competition {
+        pool.competition(replicates, opponents, |field, i| {
+            let mut rng = SmallRng::seed_from_u64(
+                seed ^ ((field as u64) << 40) ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
+            self.sample_entry(tournament, &mut rng)
         })
     }
 
@@ -338,13 +380,50 @@ fn resolve_teams(
 /// of entries that picked it to survive that round, which is exactly the
 /// marginal this module wants — no scraping of the rendered page required.
 pub fn fetch_espn(year: i32, cache_dir: &str) -> Result<PickPopularityFile, String> {
+    cached_picks(year, cache_dir, || download_espn(year))
+}
+
+/// Pick rates from the cache if entries had closed when it was written, and
+/// from `fetch` otherwise, since the public is still picking until then. If
+/// that fails an older copy is better than none, and says it is one.
+fn cached_picks(
+    year: i32,
+    cache_dir: &str,
+    fetch: impl FnOnce() -> Result<PickPopularityFile, String>,
+) -> Result<PickPopularityFile, String> {
     let cache_path = format!("{}/picks_{}.json", cache_dir, year);
-    if let Ok(text) = fs::read_to_string(&cache_path) {
-        if let Ok(file) = serde_json::from_str::<PickPopularityFile>(&text) {
-            return Ok(file);
+    let cached = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<PickPopularityFile>(&text).ok());
+
+    if let Some(file) = cached.as_ref().filter(|file| file.locked) {
+        return Ok(file.clone());
+    }
+
+    let file = match (fetch(), cached) {
+        (Ok(file), _) => file,
+        (Err(e), Some(old)) => {
+            eprintln!(
+                "NOTE: could not refresh the public's picks ({}); using the copy in {}.",
+                e, cache_path
+            );
+            return Ok(old);
+        }
+        (Err(e), None) => return Err(e),
+    };
+
+    if let Err(e) = fs::create_dir_all(cache_dir) {
+        eprintln!("could not create {}: {}", cache_dir, e);
+    } else if let Ok(json) = serde_json::to_string_pretty(&file) {
+        if let Err(e) = fs::write(&cache_path, json) {
+            eprintln!("could not cache {}: {}", cache_path, e);
         }
     }
 
+    Ok(file)
+}
+
+fn download_espn(year: i32) -> Result<PickPopularityFile, String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("Mozilla/5.0")
         .timeout(std::time::Duration::from_secs(30))
@@ -355,6 +434,7 @@ pub fn fetch_espn(year: i32, cache_dir: &str) -> Result<PickPopularityFile, Stri
     let mut rows: std::collections::HashMap<String, (i32, i32, [f64; NUM_ROUNDS])> =
         std::collections::HashMap::new();
     let mut sample_size: Option<u64> = None;
+    let mut locked = true;
 
     for round in 0..NUM_ROUNDS {
         let url = format!(
@@ -363,12 +443,18 @@ pub fn fetch_espn(year: i32, cache_dir: &str) -> Result<PickPopularityFile, Stri
             year,
             round + 1
         );
-        let body: serde_json::Value = client
+        let response = client
             .get(&url)
             .send()
-            .map_err(|e| format!("ESPN picks for {}: {}", year, e))?
+            .map_err(|e| format!("ESPN picks for {}: {}", year, e.without_url()))?;
+        if !response.status().is_success() {
+            return Err(format!("ESPN picks for {}: {}", year, response.status()));
+        }
+        let body: serde_json::Value = response
             .json()
-            .map_err(|e| format!("ESPN picks for {}: {}", year, e))?;
+            .map_err(|e| format!("ESPN picks for {}: {}", year, e.without_url()))?;
+
+        locked &= body.get("propositionLockDatePassed").and_then(|v| v.as_bool()) == Some(true);
 
         let propositions = body
             .get("propositions")
@@ -435,29 +521,18 @@ pub fn fetch_espn(year: i32, cache_dir: &str) -> Result<PickPopularityFile, Stri
         .collect();
     teams.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let file = PickPopularityFile {
+    Ok(PickPopularityFile {
         source: format!("espn:{}", year),
         sample_size,
+        locked,
         teams,
-    };
-
-    if let Err(e) = fs::create_dir_all(cache_dir) {
-        eprintln!("could not create {}: {}", cache_dir, e);
-    } else if let Ok(json) = serde_json::to_string_pretty(&file) {
-        if let Err(e) = fs::write(&cache_path, json) {
-            eprintln!("could not cache {}: {}", cache_path, e);
-        }
-    }
-
-    Ok(file)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ingest::tests::tournament;
-    use rand::rngs::SmallRng;
-    use rand::SeedableRng;
 
     fn chalk(t: &TournamentInfo) -> PickPopularity {
         PickPopularity::chalk(t, 1.5)
@@ -565,6 +640,7 @@ mod tests {
         let file = PickPopularityFile {
             source: "test".into(),
             sample_size: Some(100),
+            locked: false,
             teams: t
                 .teams
                 .iter()
@@ -593,6 +669,7 @@ mod tests {
         let file = PickPopularityFile {
             source: "short".into(),
             sample_size: None,
+            locked: false,
             teams: t.teams[..60]
                 .iter()
                 .map(|team| TeamPicks {
@@ -607,5 +684,65 @@ mod tests {
         };
         let err = PickPopularity::from_file(&file, &t).unwrap_err();
         assert!(err.contains("expected 64 teams of pick data, got 60"), "{}", err);
+    }
+
+    fn picks_file(t: &TournamentInfo, locked: bool) -> PickPopularityFile {
+        let p = chalk(t);
+        let teams = t
+            .teams
+            .iter()
+            .map(|team| TeamPicks {
+                name: team.name.clone(),
+                seed: team.seed,
+                region_id: t.r1_game_of_team[team.team_index as usize] as i32 / 8,
+                reach: (0..NUM_ROUNDS).map(|r| p.reach(r, team.team_index) as f64).collect(),
+            })
+            .collect();
+        PickPopularityFile { source: "test".to_string(), sample_size: None, locked, teams }
+    }
+
+    fn scratch_dir(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("ncaa-picks-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn picks_are_refreshed_until_entries_close_and_never_after() {
+        let t = tournament();
+        let dir = scratch_dir("refresh");
+        let labelled = |source: &str, locked| {
+            let mut file = picks_file(&t, locked);
+            file.source = source.to_string();
+            Ok(file)
+        };
+        let down = || Err("ESPN is down".to_string());
+
+        assert!(cached_picks(2027, &dir, down).is_err());
+        assert_eq!(cached_picks(2027, &dir, || labelled("sunday", false)).unwrap().source, "sunday");
+        // Still open: a failed refresh serves Sunday's, a good one replaces it.
+        assert_eq!(cached_picks(2027, &dir, down).unwrap().source, "sunday");
+        assert_eq!(cached_picks(2027, &dir, || labelled("thursday", true)).unwrap().source, "thursday");
+        let kept = cached_picks(2027, &dir, || panic!("closed picks were fetched again")).unwrap();
+        assert_eq!(kept.source, "thursday");
+        // Another year's picks are another file.
+        assert!(cached_picks(2026, &dir, down).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_of_pick_rates_that_does_not_add_up_is_rejected() {
+        let t = tournament();
+        assert!(PickPopularity::from_file(&picks_file(&t, true), &t).is_ok());
+
+        for round in 0..NUM_ROUNDS {
+            // Nobody has picked that round yet, and percentages for shares.
+            for scale in [0.0, 100.0, f64::NAN] {
+                let mut file = picks_file(&t, false);
+                file.teams.iter_mut().for_each(|team| team.reach[round] *= scale);
+                let err = PickPopularity::from_file(&file, &t).unwrap_err();
+                assert!(err.contains(&format!("round {}", round + 1)), "{}", err);
+            }
+        }
     }
 }
