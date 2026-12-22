@@ -68,7 +68,7 @@ cargo test test_expected_score
 
 ### Core Data Flow
 1. **Data Ingestion** (`api.rs`, `torvik.rs`, `ingest.rs`): Fetch game results from BartTorvik, the NCAA API, ESPN, or the frozen CSV, and parse into `GameResult` structs
-2. **Rating Calculation** (`ratings.rs`, `elo.rs`): Solve every team's strength at once by ridge least squares on game margin (default), or process games chronologically with Elo (`--ratings elo`), or use seed alone (`--ratings seed`, the fallback)
+2. **Rating Calculation** (`ratings.rs`, `elo.rs`): Solve every team's strength at once by ridge least squares on game margin, then credit the preseason AP poll (`poll.rs`) (default), or process games chronologically with Elo (`--ratings elo`), or use seed alone (`--ratings seed`, the fallback)
 3. **Tournament Setup** (`ncaa_bracket.rs`, `ingest.rs`): Read the NCAA's published bracket, then create `TournamentInfo` with 64 teams organized by region and seed
 4. **Bracket Simulation** (`bracket.rs`): Generate brackets using Monte Carlo simulation with probability-weighted outcomes
 5. **Optimization** (`exact.rs`, `ga.rs`, `anneal.rs`, `pool.rs`): the single bracket is solved exactly; the heuristics remain for portfolios and for comparison
@@ -391,19 +391,29 @@ buried in worker-thread spin.
 
 ## Data Sources (`api.rs`, `torvik.rs`, `ncaa_bracket.rs`)
 
-Three separate feeds, all free and keyless. Which one supplies ratings is
-`--source`; the other two are used regardless.
+Four separate feeds, all free and keyless. Which one supplies game results is
+`--source`; the others are used regardless.
 
 **Ratings.** `torvik` is the default because it is one request for the whole
 season instead of 158. A day-by-day source fails a season on any one bad day,
 and there is no partial credit: `--allow-partial-data` exists precisely because
 a season missing days produces ratings that look normal and are wrong. Torvik
-also marks neutral-site games, which the NCAA scoreboard does not.
+also marks neutral-site games, which the NCAA scoreboard does not (ESPN's does).
+
+**Only Division I games.** The two scoreboards list games against Division II and
+III schools and Torvik's log does not; every rating constant was measured on
+Torvik. `division_one_only` in `api.rs` drops them on the way out of the cache.
+Who is in Division I is `team_ids.csv`, plus any school that plays a full schedule
+and hosts a quarter of it — the table is one season's list, and without that rule
+a school that has since joined or left would lose all its games.
 
 The game log is two rows per game, one from each team's point of view. Home
 rows carry the whole game and away rows are dropped; neutral games have two `N`
 rows and are deduplicated on the matchup. The winner's score is written first
 regardless of which team the row is about.
+
+**The preseason AP poll** (`poll.rs`), from `sports.core.api.espn.com`. Optional:
+without it the ratings are 0.003 of log loss worse and the run says so.
 
 **The field.** `ncaa-api.henrygd.me/brackets/basketball-men/d1/{year}` is the
 NCAA's own bracket: seeds, region names, and — read off the regional finals'
@@ -485,6 +495,14 @@ Three things in here are load-bearing and were measured, not guessed:
   and at 32 the fit is worse than Elo, because over-shrinking compresses exactly
   the strong teams a tournament field is made of.
 
+**The preseason AP poll is added on top of the fit**, 0.07 points per place
+(`POLL_POINTS_PER_SPOT`): held-out log loss 0.5563 to 0.5530 over 1,066
+tournament games, interval 0.0005 to 0.0060. It must be the preseason poll — the
+latest one restates the results the ratings already have and gained nothing — and
+it is added after the fit, not used as a prior, which the games would wash out.
+`analysis/win-probability/espn_backtest.py` reproduces this, and re-checks the
+constants above on seven tournaments that did not choose them.
+
 `SEED_POINTS` is the fallback: 16 numbers fitted to the same 600 tournament games
 and projected onto the monotone cone, because the unconstrained fit rates 9-seeds
 above 8-seeds on 600 games of noise. It engages automatically, with a loud
@@ -498,7 +516,9 @@ Things that were tested and rejected, so they do not get re-proposed: an
 offence/defence split per possession (+0.0008, and it would tie the model to one
 feed's extra columns), recency weighting (slightly negative), blowout capping
 (+0.0004), seed as an extra feature on top of the ratings (actively harmful),
-ensembling (never beat its best component), and LightGBM on nineteen features
+ensembling (never beat its best component), last season's ratings as a prior
+(-0.0011, interval touching zero), a bonus for winning, shrinking toward
+conference averages, pace- or consistency-dependent variance, and LightGBM on nineteen features
 (+0.003 on tournament games with an interval straddling zero, and *worse* on the
 32,571-game late-season sample).
 
@@ -524,4 +544,5 @@ API responses are cached in `./data/` directory:
   any undecided slots. Used without asking only when all 64 slots are settled
   and every team has an NCAA id; otherwise refetched, and kept in case that
   fails.
+- `poll_{year}.json`: Preseason AP poll. Never refetched; it cannot change.
 - `picks_{year}.json`: ESPN public pick rates (see `src/field.rs`)

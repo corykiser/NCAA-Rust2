@@ -20,13 +20,15 @@
 //! Ratings are in **points of scoring margin against an average Division I
 //! team**. Nothing here needs possession counts, tempo, or box scores — only the
 //! date, the two teams, the site, and the score, which is a strict subset of
-//! what `torvik.rs` already parses. Splitting each team into offence and defence
+//! what `torvik.rs` already parses. (`add_preseason_poll` then adds one thing the
+//! games cannot say, when it can be had.) Splitting each team into offence and defence
 //! per possession scored 0.0008 better, which is not a difference, and would
 //! have tied the model to one feed's extra columns.
 
 use crate::elo::ELO_PER_538_POINT;
 use crate::game_result::GameResult;
 use crate::names;
+use crate::poll::{PreseasonPoll, POLL_SPOTS};
 use crate::team_ids;
 use std::collections::BTreeMap;
 
@@ -51,6 +53,20 @@ pub const DEFAULT_HOME_EDGE: f64 = 3.09;
 /// the fit is worse than Elo, because over-shrinking compresses exactly the
 /// strong teams a tournament field is made of.
 pub const RIDGE_LAMBDA: f64 = 1.0;
+
+/// Points added to a team's rating for each place it held in the preseason AP
+/// poll, counting up from 25th: 0.07 for the last team in, 1.75 for the first.
+///
+/// Fitted to the part of game margins the ratings leave unexplained, over sixteen
+/// seasons: 0.071 ± 0.016, pooling the tournament (0.136) with the six weeks
+/// before it (0.053). The tournament alone would double it, but that is 1,066
+/// games against 28,000, and the two disagree by two standard errors.
+///
+/// Refitted without the season it was scored on, it took tournament log loss
+/// from 0.5563 to 0.5530, a gain of 0.0033 with an interval of 0.0005 to 0.0060.
+/// Small, but nothing else tried on top of the game log has cleared zero.
+/// `analysis/win-probability/espn_backtest.py` is where these come from.
+pub const POLL_POINTS_PER_SPOT: f64 = 0.07;
 
 /// The 538 rating of an average Division I team. Anchored to Elo's own anchor so
 /// the two rating sources land on the same scale and can be raced directly.
@@ -114,6 +130,23 @@ pub struct RidgeRatings {
 impl RidgeRatings {
     pub fn team_count(&self) -> usize {
         self.names.len()
+    }
+
+    /// Credit teams for where the preseason AP poll had them.
+    ///
+    /// Returns how many of its teams have a rating to credit. Added to the
+    /// finished ratings rather than to the fit: the games would otherwise wash
+    /// it out by March, which is when it was measured to be worth something.
+    pub fn add_preseason_poll(&mut self, poll: &PreseasonPoll) -> usize {
+        let mut credited = 0;
+        for team in &poll.ranked {
+            if let Ok(i) = self.ids.binary_search(&team.team_id) {
+                self.points[i] += POLL_POINTS_PER_SPOT * f64::from(POLL_SPOTS + 1 - team.rank);
+                credited += 1;
+            }
+        }
+        center(&mut self.points);
+        credited
     }
 
     /// Points above an average Division I team, by exact name.
@@ -258,10 +291,7 @@ pub fn fit(games: &[GameResult], lambda: f64) -> Result<RidgeRatings, String> {
     let mut points: Vec<f64> = solution[..n].to_vec();
     // Ridge already lands near the minimum-norm (mean-zero) solution; centring
     // makes "points above average" exact rather than approximate.
-    let mean = points.iter().sum::<f64>() / n as f64;
-    for v in points.iter_mut() {
-        *v -= mean;
-    }
+    center(&mut points);
 
     Ok(RidgeRatings {
         ids: ids.into_iter().map(str::to_string).collect(),
@@ -270,6 +300,14 @@ pub fn fit(games: &[GameResult], lambda: f64) -> Result<RidgeRatings, String> {
         home_edge: solution[home],
         games_used: played,
     })
+}
+
+/// Shift ratings so that they average zero.
+fn center(points: &mut [f64]) {
+    let mean = points.iter().sum::<f64>() / points.len() as f64;
+    for v in points.iter_mut() {
+        *v -= mean;
+    }
 }
 
 /// Dot product with the reduction split four ways.
@@ -530,6 +568,35 @@ mod tests {
         assert_eq!(r.points_for_name("South Florida").unwrap(), south);
         // A school with no rated games is missing, not its nearest neighbour.
         assert!(r.points_for_team(&id("fla-atlantic"), "Florida Atlantic").is_err());
+    }
+
+    #[test]
+    fn the_preseason_poll_credits_ranked_teams_by_place() {
+        use crate::poll::RankedTeam;
+        let games = vec![
+            game(1, "Alpha", "Bravo", 80, 70, true),
+            game(2, "Bravo", "Charlie", 80, 70, true),
+            game(3, "Charlie", "Delta", 80, 70, true),
+        ];
+        let before = fit(&games, RIDGE_LAMBDA).expect("fits");
+        let mut after = before.clone();
+        let ranked = [("alpha", 25), ("delta", 1), ("nobody rated", 2)]
+            .map(|(id, rank)| RankedTeam { team_id: id.into(), rank });
+        let credited =
+            after.add_preseason_poll(&PreseasonPoll { year: 2026, ranked: ranked.to_vec() });
+
+        assert_eq!(credited, 2, "one of the three has no games");
+        // Against Bravo, who is unranked: only differences reach a probability.
+        let gain = |name: &str| {
+            let over_bravo = |r: &RidgeRatings| {
+                r.points_for_name(name).unwrap() - r.points_for_name("Bravo").unwrap()
+            };
+            over_bravo(&after) - over_bravo(&before)
+        };
+        assert!((gain("Delta") - 25.0 * POLL_POINTS_PER_SPOT).abs() < 1e-9);
+        assert!((gain("Alpha") - POLL_POINTS_PER_SPOT).abs() < 1e-9);
+        assert!(gain("Charlie").abs() < 1e-9);
+        assert!(after.points.iter().sum::<f64>().abs() < 1e-9, "still centred");
     }
 
     /// An empty or single-team log is an error, not a field of average teams.

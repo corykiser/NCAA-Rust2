@@ -273,7 +273,7 @@ What could actually go wrong, and what happens if it does:
 |---|---|---|
 | Torvik puts `getgamestats.php` behind the same JS gate as `trank.php` | plausible — the site demonstrably does this elsewhere | a `POST js_test_submitted=1` then `GET` with the cookie gets through; that is how the backtest read `trank.php` |
 | Column layout moves | low — stable 11 seasons | `parse_game_log`'s "more than 10% of rows unparsable" guard already fails loudly instead of producing quietly wrong ratings |
-| Torvik stops publishing entirely | low, but it is one person's website with no SLA | fall back to the NCAA or ESPN feed already in `api.rs`. The margin fit needs only scores, so it survives the switch — but neither scoreboard marks neutral-site games, so ~12% of games would lose their home term |
+| Torvik stops publishing entirely | low, but it is one person's website with no SLA | fall back to the NCAA or ESPN feed already in `api.rs`. The margin fit needs only scores, so it survives the switch — but the NCAA's scoreboard does not mark neutral-site games (ESPN's does), so ~12% of its games are given a home term they should not have; that costs 0.0010 |
 | Ratings needed without the game log at all | — | `barttorvik.com/YYYY_team_results.csv`, static and ungated, carries adjOE/adjDE/barthag/tempo directly |
 
 The one honest caveat: this is a single volunteer-run site, and every free
@@ -281,6 +281,72 @@ alternative for college basketball is in the same position. The mitigation is
 that the model is cheap enough to re-fit from any source of scores, which is why
 the margin form (E) is the one to build rather than the possession form (F) — the
 possession form would strand you on Torvik specifically.
+
+## Checked again on data it was not fitted to
+
+`analysis/win-probability/espn_backtest.py` scores the shipped model on ESPN's
+scoreboards for 2010-2026: 92,151 games, and 1,066 tournament games. Another
+feed, and seven tournaments (2010-2016) that had no part in any choice above.
+Ratings are frozen the day before each tournament, where the tables above update
+them after every game.
+
+| | tourney log loss | against the shipped constants |
+|---|---|---|
+| **As shipped, before the poll below** | **0.5563** | |
+| 2010-2016 only / 2017-2026 only | 0.5690 / 0.5463 | |
+| λ = 0.5 / λ = 2 | 0.5565 / 0.5571 | +0.0002 / +0.0009 |
+| λ = 8 | 0.5728 | +0.0166 [+0.0066, +0.0262] |
+| Margins capped at 30 / at 20 | 0.5556 / 0.5664 | -0.0007 / +0.0101 |
+| No neutral-site flags | 0.5572 | +0.0010 [-0.0003, +0.0022] |
+| Games against non-Division I schools left in | 0.5594 | +0.0031 [-0.0009, +0.0070] |
+| Both of those | 0.5604 | +0.0041 [+0.0002, +0.0079] |
+
+The constants hold. The best link scale on this data is 7.20 points per logit,
+with an interval of 6.29 to 8.41 around the shipped 7.109, and in each of six
+bands from 55% to 97% the favourite won as often as it was given to, within
+noise.
+
+**Two rows were a fault in this repo.** The NCAA and ESPN scoreboards list games
+against Division II and III schools, BartTorvik's log does not, and everything
+here was measured on BartTorvik. So `--source ncaa` was running the "both" row
+and `--source espn` the one above it. `api.rs` now leaves those games out. What
+remains for the NCAA's feed is the missing neutral-site flag.
+
+### The preseason AP poll
+
+Worth 0.07 points of rating per place, counting up from 25th, so 1.75 for the
+top team. It is the only thing tried on top of the game log whose gain clears
+zero:
+
+| | points per place |
+|---|---|
+| Tournament games | 0.136 ± 0.034 |
+| The six weeks before it | 0.053 ± 0.018 |
+| Pooled, and shipped as 0.07 | 0.071 ± 0.016 |
+
+With the strength refitted each time without the season being scored, log loss
+goes from 0.5563 to 0.5530: **-0.0033 [-0.0060, -0.0005]**, better in 12 of 16
+seasons and in both halves of the data. The link does not need refitting around
+it (7.54, interval 6.61 to 8.79).
+
+Why it should work: by March the ratings have seen some thirty games a team. That
+leaves real uncertainty, and what informed people expected of a roster is
+evidence the scores do not contain. Why it is not larger: the tournament's own
+estimate is twice what ships, but it disagrees with the far bigger sample before
+it by two standard errors, so the two were pooled rather than the flattering one
+taken.
+
+It was one of about ten ideas tried, which is a reason for some doubt about the
+size. The others, all on the same games and none clearing zero: the AP poll from
+just *before* the tournament (+0.0010 — it restates the results), last season's
+ratings (-0.0011), a bonus for winning (-0.0006), shrinking toward conference
+rather than overall average (+0.0007), a 60-day half-life (+0.0048), allowing for
+pace (+0.0006) or for how erratic a team is (+0.0007), and a curved link
+(+0.0008).
+
+For scale, closing betting lines scored 0.0039 better than the ratings without
+the poll on the 848 of these games that have them, with an interval of -0.0123 to
++0.0044. There is not much further to go.
 
 ## What was built
 
@@ -296,6 +362,9 @@ Items 1 and 2 are implemented, in `src/ratings.rs`, behind `--ratings`:
   automatically with a loud banner whenever the chosen model cannot be produced:
   a dead feed, an unplayed season, a degenerate fit. Picking it explicitly skips
   the game fetch entirely.
+
+The preseason poll is applied to the `adjusted` ratings after the fit, from
+`src/poll.rs`. If ESPN cannot supply it the run says so and carries on without.
 
 Sanity check on real data, 2025-26: the fit's top three are Michigan, Duke,
 Arizona and its home edge is +2.96 points. Torvik's published T-Rank for the same
@@ -346,5 +415,5 @@ would trade a real invalidation bug for eleven milliseconds.
    and Brier on three populations — belongs where a rating change can be
    evaluated the way an optimizer change already is.
 
-Everything else in this document is inside the noise of 600 tournament games,
-which is all the tournament games that exist.
+Everything else in this document is inside the noise of the tournament games
+there are to test it on.

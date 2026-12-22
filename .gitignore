@@ -1,2 +1,5 @@
 /target
 data/
+# Downloads for analysis/win-probability/espn_backtest.py
+/analysis/win-probability/espn/
+/analysis/win-probability/polls/

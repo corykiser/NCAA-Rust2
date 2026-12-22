@@ -28,6 +28,22 @@ python3 exp_gbdt.py      # builds feats.pkl (slow: ~15 min)
 python3 final_table.py   # the headline table
 ```
 
+## The second check
+
+`espn_backtest.py` stands alone: another feed (ESPN's scoreboards), more seasons
+(2010-2026), numpy and nothing else. It scores the constants in `src/ratings.rs`
+on data that did not choose them, and it is where `POLL_POINTS_PER_SPOT` comes
+from.
+
+```bash
+python3 espn_backtest.py fetch   # ~2,750 small requests, about 4 minutes
+python3 espn_backtest.py         # a few seconds
+```
+
+It freezes ratings the day before each tournament and uses the shipped link
+rather than refitting it, so its numbers are not comparable with the tables from
+the rest of this directory.
+
 ## Protocol
 
 Every prediction is walk-forward: a game is scored with ratings built only from

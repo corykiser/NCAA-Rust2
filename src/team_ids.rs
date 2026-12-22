@@ -14,7 +14,7 @@
 //! exactly, or not at all.
 
 use crate::names;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const TABLE: &str = include_str!("team_ids.csv");
@@ -23,6 +23,7 @@ const TABLE: &str = include_str!("team_ids.csv");
 const PREFIX: &str = "ncaa:";
 
 struct Ids {
+    slugs: HashSet<&'static str>,
     by_espn_id: HashMap<&'static str, &'static str>,
     /// Normalized NCAA and BartTorvik names, to slug.
     by_name: HashMap<String, &'static str>,
@@ -43,14 +44,17 @@ fn rows() -> impl Iterator<Item = [&'static str; 4]> {
 fn ids() -> &'static Ids {
     static IDS: OnceLock<Ids> = OnceLock::new();
     IDS.get_or_init(|| {
+        let mut slugs = HashSet::new();
         let mut by_espn_id = HashMap::new();
         let mut by_name = HashMap::new();
         for [slug, espn_id, ncaa_name, torvik_name] in rows() {
+            slugs.insert(slug);
             by_espn_id.insert(espn_id, slug);
             by_name.insert(names::normalize(ncaa_name), slug);
             by_name.insert(names::normalize(torvik_name), slug);
         }
         Ids {
+            slugs,
             by_espn_id,
             by_name,
         }
@@ -87,10 +91,17 @@ pub fn is_canonical(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Whether `id` is a school in the table, all of which are in Division I.
+///
+/// Not the same as [`is_canonical`]: the NCAA gives every school a slug, and its
+/// Division I scoreboard lists the Division II and III schools that visit.
+pub fn is_listed(id: &str) -> bool {
+    id.strip_prefix(PREFIX).is_some_and(|slug| ids().slugs.contains(slug))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn the_table_is_one_row_per_school() {

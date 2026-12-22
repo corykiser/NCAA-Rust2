@@ -13,6 +13,7 @@ mod ncaa_bracket;
 mod names;
 mod optimize;
 mod picks;
+mod poll;
 mod pool;
 mod portfolio;
 mod ratings;
@@ -591,6 +592,40 @@ fn announce_fallback(why: &str) {
     println!("{}", "!".repeat(72));
 }
 
+/// Work the preseason AP poll into fitted ratings, or say why it is not there.
+///
+/// Going without costs 0.003 of log loss. That is worth a line, not a refusal,
+/// and nowhere near a reason to give up the ratings and fall back to seeds.
+fn add_preseason_poll(fit: &mut ratings::RidgeRatings, season: &str, client: &api::ApiClient) {
+    let poll = season
+        .rsplit('-')
+        .next()
+        .and_then(|year| year.parse().ok())
+        .ok_or_else(|| format!("cannot read a year from season '{}'", season))
+        .and_then(|year| client.preseason_poll(year));
+    match poll {
+        Ok(poll) => {
+            let credited = fit.add_preseason_poll(&poll);
+            println!(
+                "  preseason AP poll: {} ranked teams, worth up to {:+.2} points",
+                credited,
+                ratings::POLL_POINTS_PER_SPOT * f64::from(poll::POLL_SPOTS)
+            );
+            if credited < poll.ranked.len() {
+                println!(
+                    "  NOTE: {} ranked team(s) have no games in this log and got no credit.",
+                    poll.ranked.len() - credited
+                );
+            }
+        }
+        Err(e) => println!(
+            "  NOTE: no preseason AP poll, so these ratings are from games alone, \n\
+             \x20       which is slightly less accurate. {}",
+            e
+        ),
+    }
+}
+
 /// Fit whichever rating model was asked for, falling back to seeds if it cannot
 /// be produced.
 fn fit_ratings(
@@ -638,7 +673,7 @@ fn fit_ratings(
                 games.len()
             );
             match ratings::fit(&games, ratings::RIDGE_LAMBDA) {
-                Ok(fit) => {
+                Ok(mut fit) => {
                     println!(
                         "  {} teams, {} games, home edge {:+.2} points",
                         fit.team_count(),
@@ -659,6 +694,7 @@ fn fit_ratings(
                             ratings::DEFAULT_HOME_EDGE
                         );
                     }
+                    add_preseason_poll(&mut fit, season, client);
                     Ok(FittedRatings::Adjusted(fit))
                 }
                 Err(e) => {

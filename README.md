@@ -194,6 +194,11 @@ never finishes propagating — which is why it loses to the seed numbers the
 selection committee published. The adjusted fit solves for every team
 simultaneously and lands within noise of BartTorvik's own published T-Rank.
 
+The adjusted ratings also credit teams for where the preseason AP poll had them,
+up to 1.75 points for the top team. Over sixteen tournaments that improved log
+loss by a further 0.003, on seasons held out of the fit. The poll is fetched
+once a season; without it the run says so and uses the games alone.
+
 `seed` is the backup. It is used automatically, with a loud banner, whenever the
 chosen model cannot be produced — no game log, an empty season, a degenerate
 fit — because a bracket built from seeds is worth entering and a bracket built
@@ -222,17 +227,21 @@ Everything the optimizer needs is free and needs no key or account.
 | `--source` | Where it comes from | How it fetches | Notes |
 |---|---|---|---|
 | `torvik` (default) | `barttorvik.com` season game log | One CSV request for the whole season | Marks neutral-site games |
-| `ncaa` | `ncaa-api.henrygd.me` scoreboard | One request per day, ~158 per season | Official results; no neutral-site flag |
+| `ncaa` | `ncaa-api.henrygd.me` scoreboard | One request per day, ~158 per season | Official results; no neutral-site flag, which costs about 0.001 of log loss |
 | `espn` | `site.api.espn.com` scoreboard | One request per day | Frequently answers `403` to cloud and datacenter IPs |
 | `csv` | Bundled `fivethirtyeight_ncaa_forecasts.csv` | Local file | **Frozen 2023 data.** FiveThirtyEight shut down in 2025 |
 
-`--source` only decides where *ratings* come from. Two other feeds are used
-regardless, and both are also free:
+The `ncaa` and `espn` scoreboards include games against schools outside Division
+I. Those are left out, because they inflate the ratings of whoever scheduled them.
+
+`--source` only decides where *game results* come from. Three other feeds are used
+regardless, and all are also free:
 
 - **The field**: `ncaa-api.henrygd.me/brackets/basketball-men/d1/{year}` — the
   NCAA's published bracket, with every seed, the region names, and the Final
   Four pairing. Fetched automatically, for `--tournament-year` or the
   tournament that ends the season.
+- **The preseason AP poll**: `sports.core.api.espn.com`, for the default ratings.
 - **The opposing pool**: ESPN Tournament Challenge pick rates, via
   `--fetch-picks {year}` (see [Objectives](#objectives)).
 
@@ -390,6 +399,7 @@ src/
 ├── names.rs         # Deterministic team-name resolution
 ├── team_ids.rs      # One id per school across feeds (table in team_ids.csv)
 ├── ratings.rs       # Opponent-adjusted ratings (default) and the seed fallback
+├── poll.rs          # The preseason AP poll, credited on top of those ratings
 ├── elo.rs           # ELO rating calculations
 ├── api.rs           # HTTP clients, caching, and the per-day scoreboard sources
 ├── torvik.rs        # BartTorvik season game log (the default ratings source)
