@@ -32,8 +32,10 @@ ga:
 
 # Simulation pool settings
 simulation:
-  # Number of random brackets for scoring (higher = more accurate but slower)
-  pool_size: 10000
+  # Number of simulated tournaments to score against (higher = more accurate but
+  # slower). Left out, exact-basis portfolios use 60000 and the genetic
+  # algorithms and annealing use 10000.
+  # pool_size: 60000
   # Regenerate pool each generation (false = reuse for consistency)
   regenerate_pool: false
 
@@ -41,5 +43,3 @@ simulation:
 portfolio:
   # Number of brackets in portfolio
   num_brackets: 5
-  # Use best-ball scoring (max score in portfolio per simulation)
-  best_ball: true

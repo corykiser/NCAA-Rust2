@@ -195,9 +195,10 @@ fn default_smart_mutation_rate() -> f64 { 0.8 }
 /// Simulation pool settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulationSettings {
-    /// Number of random brackets in the simulation pool
-    #[serde(default = "default_pool_size")]
-    pub pool_size: usize,
+    /// Number of simulated tournaments to score against. Unset, it depends on
+    /// what is asking: see `exact_basis_pool_size` and `heuristic_pool_size`.
+    #[serde(default)]
+    pub pool_size: Option<usize>,
 
     /// Whether to regenerate pool each generation (false = reuse)
     #[serde(default = "default_regenerate_pool")]
@@ -207,13 +208,27 @@ pub struct SimulationSettings {
 impl Default for SimulationSettings {
     fn default() -> Self {
         SimulationSettings {
-            pool_size: default_pool_size(),
+            pool_size: None,
             regenerate_pool: default_regenerate_pool(),
         }
     }
 }
 
-fn default_pool_size() -> usize { 10000 }
+impl SimulationSettings {
+    /// For `exact-basis` portfolios. Finishing first is a rare event, so
+    /// estimating it takes a bigger sample than an average score does: 60,000
+    /// rather than 10,000 was worth 0.1 to 0.5 points of held-out win chance.
+    pub fn exact_basis_pool_size(&self) -> usize {
+        self.pool_size.unwrap_or(60_000)
+    }
+
+    /// For the genetic algorithms and annealing, which score far more
+    /// candidates and only ever average.
+    pub fn heuristic_pool_size(&self) -> usize {
+        self.pool_size.unwrap_or(10_000)
+    }
+}
+
 fn default_regenerate_pool() -> bool { false }
 
 /// Portfolio optimization settings
@@ -222,23 +237,17 @@ pub struct PortfolioSettings {
     /// Number of brackets in the portfolio
     #[serde(default = "default_num_brackets")]
     pub num_brackets: usize,
-
-    /// Use best-ball scoring (max score across portfolio per simulation)
-    #[serde(default = "default_best_ball")]
-    pub best_ball: bool,
 }
 
 impl Default for PortfolioSettings {
     fn default() -> Self {
         PortfolioSettings {
             num_brackets: default_num_brackets(),
-            best_ball: default_best_ball(),
         }
     }
 }
 
 fn default_num_brackets() -> usize { 5 }
-fn default_best_ball() -> bool { true }
 
 /// Parse seed scoring string to enum
 pub fn parse_seed_scoring(s: &str) -> Option<SeedScoring> {
@@ -286,8 +295,10 @@ ga:
 
 # Simulation pool settings
 simulation:
-  # Number of random brackets for scoring (higher = more accurate but slower)
-  pool_size: 10000
+  # Number of simulated tournaments to score against (higher = more accurate but
+  # slower). Left out, exact-basis portfolios use 60000 and the genetic
+  # algorithms and annealing use 10000.
+  # pool_size: 60000
   # Regenerate pool each generation (false = reuse for consistency)
   regenerate_pool: false
 
@@ -295,8 +306,6 @@ simulation:
 portfolio:
   # Number of brackets in portfolio
   num_brackets: 5
-  # Use best-ball scoring (max score in portfolio per simulation)
-  best_ball: true
 "#.to_string()
 }
 
@@ -308,7 +317,8 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.ga.population_size, 100);
-        assert_eq!(config.simulation.pool_size, 10000);
+        assert_eq!(config.simulation.exact_basis_pool_size(), 60_000);
+        assert_eq!(config.simulation.heuristic_pool_size(), 10_000);
     }
 
     #[test]
@@ -323,7 +333,8 @@ simulation:
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.ga.population_size, 200);
         assert_eq!(config.ga.generations, 500);
-        assert_eq!(config.simulation.pool_size, 50000);
+        assert_eq!(config.simulation.exact_basis_pool_size(), 50_000);
+        assert_eq!(config.simulation.heuristic_pool_size(), 50_000);
         // Defaults should still work
         assert_eq!(config.ga.mutation_rate, 0.15);
     }
@@ -345,5 +356,17 @@ simulation:
         config.scoring.seed_scoring[2] = "mutliply".to_string();
         let err = config.to_scoring_config().unwrap_err();
         assert!(err.contains("seed_scoring[2]"), "{}", err);
+    }
+
+    #[test]
+    fn the_config_files_we_hand_out_change_nothing() {
+        // One is loaded whenever the program runs from the repository, so a
+        // number written into it overrides a default everywhere.
+        let defaults = serde_yaml::to_string(&Config::default()).unwrap();
+        let shipped = include_str!("../config.yaml");
+        for text in [shipped, &generate_sample_config()] {
+            let config: Config = serde_yaml::from_str(text).unwrap();
+            assert_eq!(serde_yaml::to_string(&config).unwrap(), defaults);
+        }
     }
 }

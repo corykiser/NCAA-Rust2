@@ -138,9 +138,34 @@ pub fn solve(
 ) -> Result<ExactSolution, LockError> {
     let forced = forced_winners(tournament, locks)?;
     let table = ScoreTable::new(scoring);
+    let (winners, expected_value) = solve_for(tournament, &forced, |game, t| {
+        table.get(ROUND_OF[game], tournament.seed_of[t as usize])
+            * tournament.advancement.win_prob(game, t)
+    })?;
+
+    let binary = tournament.binary_from_winners(&winners);
+    let bracket = Bracket::new_from_binary(tournament, &binary, Some(scoring));
+
+    Ok(ExactSolution {
+        expected_value,
+        bracket,
+    })
+}
+
+/// The legal bracket whose picks are worth the most in total, and that total,
+/// where `value(game, team)` is what picking `team` to win `game` is worth.
+///
+/// Expected points is one such value. The portfolio search has others: points
+/// counted only over the tournaments where an entry could still change the
+/// result (`crate::optimize`). Nothing in the recurrence cares which.
+pub fn solve_for(
+    tournament: &TournamentInfo,
+    forced: &[Option<u8>; NUM_GAMES],
+    value: impl Fn(usize, u8) -> f64,
+) -> Result<([u8; NUM_GAMES], f64), LockError> {
     let adv = &tournament.advancement;
 
-    // best[g][t]: expected points from g's subtree given t wins g.
+    // best[g][t]: most value from g's subtree given t wins g.
     let mut best = vec![[f64::NEG_INFINITY; NUM_TEAMS]; NUM_GAMES];
     // Best achievable in each subtree, and the pick that achieves it.
     let mut best_sub = [f64::NEG_INFINITY; NUM_GAMES];
@@ -149,8 +174,6 @@ pub fn solve(
     // Games are numbered so that every child has a lower index than its parent,
     // which makes a single forward pass a valid topological order.
     for game in 0..NUM_GAMES {
-        let round = ROUND_OF[game];
-
         for &t in adv.subtree(game) {
             if let Some(required) = forced[game] {
                 if t != required {
@@ -158,7 +181,7 @@ pub fn solve(
                 }
             }
 
-            let own = table.get(round, tournament.seed_of[t as usize]) * adv.win_prob(game, t);
+            let own = value(game, t);
 
             let total = if game < 32 {
                 own
@@ -191,7 +214,7 @@ pub fn solve(
             // silently wrong bracket.
             return Err(LockError::Conflict {
                 game,
-                round,
+                round: ROUND_OF[game],
                 first: "constraints".to_string(),
                 second: "bracket structure".to_string(),
             });
@@ -200,14 +223,7 @@ pub fn solve(
 
     let mut winners = [0u8; NUM_GAMES];
     assign_winner(NUM_GAMES - 1, best_pick[NUM_GAMES - 1], adv, &best_pick, &mut winners);
-
-    let binary = tournament.binary_from_winners(&winners);
-    let bracket = Bracket::new_from_binary(tournament, &binary, Some(scoring));
-
-    Ok(ExactSolution {
-        expected_value: best_sub[NUM_GAMES - 1],
-        bracket,
-    })
+    Ok((winners, best_sub[NUM_GAMES - 1]))
 }
 
 fn assign_winner(
@@ -270,14 +286,24 @@ mod tests {
         c
     }
 
-    /// Best expected value obtainable in one region, by enumerating all 2^15
-    /// ways that region can play out.
+    /// What a pick is worth when the goal is expected points.
+    fn expected_points<'a>(
+        t: &'a crate::ingest::TournamentInfo,
+        scoring: &ScoringConfig,
+    ) -> impl Fn(usize, u8) -> f64 + 'a {
+        let table = ScoreTable::new(scoring);
+        move |game, w| {
+            table.get(ROUND_OF[game], t.seed_of[w as usize]) * t.advancement.win_prob(game, w)
+        }
+    }
+
+    /// Most value obtainable in one region, by enumerating all 2^15 ways that
+    /// region can play out.
     fn brute_force_region(
         t: &crate::ingest::TournamentInfo,
         region: usize,
-        scoring: &ScoringConfig,
+        worth: impl Fn(usize, u8) -> f64,
     ) -> f64 {
-        let table = ScoreTable::new(scoring);
         let games: Vec<usize> = (region * 8..region * 8 + 8)
             .chain(32 + region * 4..32 + region * 4 + 4)
             .chain(48 + region * 2..48 + region * 2 + 2)
@@ -297,8 +323,7 @@ mod tests {
                 let other = if bit_true == a { b } else { a };
                 let w = if pattern >> bit & 1 == 1 { bit_true } else { other };
                 winners[game] = w;
-                value += table.get(ROUND_OF[game], t.seed_of[w as usize])
-                    * t.advancement.win_prob(game, w);
+                value += worth(game, w);
             }
 
             if value > best {
@@ -318,7 +343,7 @@ mod tests {
         let scoring = regions_only();
 
         let solution = solve(&t, &scoring, &[]).unwrap();
-        let brute: f64 = (0..4).map(|r| brute_force_region(&t, r, &scoring)).sum();
+        let brute: f64 = (0..4).map(|r| brute_force_region(&t, r, expected_points(&t, &scoring))).sum();
 
         assert!(
             (solution.expected_value - brute).abs() < 1e-9,
@@ -527,5 +552,28 @@ mod tests {
             }
         }
         assert!((total - solution.expected_value).abs() < 1e-9);
+    }
+
+    #[test]
+    fn any_value_of_a_pick_is_maximized_not_just_expected_points() {
+        // The portfolio search asks for values that are not probabilities times
+        // points and need not make basketball sense, so neither do these.
+        let t = tournament();
+        for salt in 1..=3u64 {
+            let worth = |game: usize, team: u8| {
+                if game >= 60 {
+                    return 0.0; // decouples the regions, as `regions_only` does
+                }
+                let mixed = (salt << 32 | (game as u64) << 8 | team as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                (mixed >> 40) as f64 / (1u64 << 24) as f64
+            };
+            let (winners, total) = solve_for(&t, &[None; NUM_GAMES], worth).unwrap();
+            let exhaustive: f64 = (0..4).map(|region| brute_force_region(&t, region, worth)).sum();
+            assert!((total - exhaustive).abs() < 1e-9, "{} vs {}", total, exhaustive);
+
+            let claimed: f64 = (0..NUM_GAMES).map(|game| worth(game, winners[game])).sum();
+            assert!((total - claimed).abs() < 1e-9, "{} vs {}", total, claimed);
+        }
     }
 }

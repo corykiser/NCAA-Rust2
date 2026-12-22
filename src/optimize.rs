@@ -28,6 +28,15 @@
 //! by construction, so the sweep converges — this is coordinate ascent, and it
 //! terminates at a portfolio no single-entry change can improve.
 //!
+//! **The exact solver can propose replacements, not just starting points.** Both
+//! of those neighbourhoods change one team's path. A better bracket several
+//! changes away is out of reach if every step towards it loses ground. But
+//! "points, counted only over the tournaments where this entry could still
+//! change the result" is linear in the picks, so the same dynamic program finds
+//! the best bracket for exactly those tournaments, all 63 games at once — see
+//! [`Objective::proposals`]. The proposal is then scored like any other
+//! candidate, so a bad one costs time and nothing else.
+//!
 //! What it does not claim: this is a strong local optimum, not the global one.
 //! Nothing tractable gives the global optimum for best-ball. But it dominates a
 //! random-initialized GA on both axes that matter — it scores higher, and it is
@@ -39,8 +48,14 @@ use crate::ga::LockSet;
 use crate::ingest::TournamentInfo;
 use crate::picks::{all_moves, Picks};
 use crate::score::{Competition, ScenarioPool, ScoredPicks};
+use crate::tree::{NUM_GAMES, ROUND_OF};
 use rayon::prelude::*;
 use std::collections::HashSet;
+
+/// How near to the winning score counts as "could still change the result", as
+/// fractions of the average winning score. No single width was best, and trying
+/// all of them costs a few exact solves.
+const LEVERAGE_WIDTHS: [f64; 5] = [0.01, 0.03, 0.06, 0.12, 0.25];
 
 /// What the portfolio search maximizes.
 ///
@@ -66,6 +81,61 @@ impl<'a> Objective<'a> {
         match self {
             Objective::BestBall => pool.mean_max_with(candidate, baseline),
             Objective::FirstPlace(c) => pool.mean_win_share_with(candidate, baseline, c),
+        }
+    }
+
+    /// Brackets that are exactly optimal over the tournaments where replacing
+    /// `incumbent` could matter, given the rest of the portfolio scores
+    /// `baseline`.
+    ///
+    /// For best-ball those are the tournaments `incumbent` is the best entry
+    /// in, and the proposal can never be worse than `incumbent`: it scores at
+    /// least as much there, and elsewhere the baseline stands. Finishing first
+    /// is a threshold rather than a sum, so there the tournaments are weighted
+    /// by how close the finish was, at several ideas of close.
+    fn proposals(
+        &self,
+        tournament: &TournamentInfo,
+        pool: &ScenarioPool,
+        forced: &[Option<u8>; NUM_GAMES],
+        incumbent: &Picks,
+        baseline: &[f32],
+    ) -> Vec<Picks> {
+        let scores = pool.scores(&pool.prepare(incumbent));
+        let solve = |weights: Vec<f32>| {
+            let wins = pool.weighted_wins(&weights);
+            // The second term only separates teams that won nothing in the
+            // weighted scenarios: better the likelier one than the first listed.
+            let value = |game: usize, team: u8| {
+                let likely = tournament.advancement.win_prob(game, team);
+                pool.points().get(ROUND_OF[game], team) as f64 * wins[game][team as usize]
+                    + 1e-9 * likely
+            };
+            let (winners, _) = exact::solve_for(tournament, forced, value).ok()?;
+            Some(Picks::from_winners(tournament, &winners))
+        };
+
+        match self {
+            Objective::BestBall => {
+                let weights = scores.iter().zip(baseline);
+                solve(weights.map(|(s, b)| if s > b { 1.0 } else { 0.0 }).collect())
+                    .into_iter()
+                    .collect()
+            }
+            Objective::FirstPlace(c) => {
+                let winning_score = c.mean_top_score();
+                let settings: Vec<(f32, bool)> = LEVERAGE_WIDTHS
+                    .iter()
+                    .map(|w| (w * winning_score).max(f64::from(f32::EPSILON)) as f32)
+                    .flat_map(|width| [(width, false), (width, true)])
+                    .collect();
+                settings
+                    .into_par_iter()
+                    .filter_map(|(width, losses_only)| {
+                        solve(c.leverage(&scores, baseline, width, losses_only))
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -290,8 +360,31 @@ fn argmax_against(
         })
 }
 
-/// Sweep entries one at a time, replacing each with the best alternative the
-/// neighbourhood offers, until a full sweep changes nothing.
+/// The candidate worth most against `baseline`, and its value.
+fn best_of(
+    pool: &ScenarioPool,
+    candidates: &[Picks],
+    baseline: &[f32],
+    objective: Objective<'_>,
+) -> Option<(Picks, f64)> {
+    let values: Vec<f64> = candidates
+        .par_iter()
+        .map(|p| objective.value(pool, &pool.prepare(p), baseline))
+        .collect();
+
+    // Ties go to the lowest index, so the answer does not depend on how rayon
+    // happened to schedule the work.
+    let mut best: Option<(Picks, f64)> = None;
+    for (&picks, value) in candidates.iter().zip(values) {
+        if best.map_or(true, |(_, top)| value > top) {
+            best = Some((picks, value));
+        }
+    }
+    best
+}
+
+/// Sweep entries one at a time, replacing each with the best alternative on
+/// offer, until a full sweep changes nothing.
 fn polish(
     tournament: &TournamentInfo,
     pool: &ScenarioPool,
@@ -301,10 +394,13 @@ fn polish(
     objective: Objective<'_>,
     verbose: bool,
 ) -> (Vec<Picks>, usize) {
-    // Every accepted swap strictly raises best-ball and the objective is
-    // bounded, so this terminates on its own; the cap is a safety net against a
+    // Every accepted swap strictly raises the objective, which is bounded, so
+    // this terminates on its own; the cap is a safety net against a
     // floating-point cycle, not an expected exit.
     const MAX_SWEEPS: usize = 32;
+
+    let forced = exact::forced_winners(tournament, &locks.locks)
+        .expect("locks that conflict are rejected before any search starts");
 
     let mut current = objective.value_of(pool, &pool.prepare_all(&portfolio));
     let mut sweeps = 0;
@@ -349,28 +445,26 @@ fn polish(
                 }
             }
 
-            let best = candidates
-                .par_iter()
-                .map(|p| objective.value(pool, &pool.prepare(p), &baseline))
-                .enumerate()
-                // Ties go to the lowest index, so the answer does not depend on
-                // how rayon happened to schedule the work.
-                .max_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap()
-                        .reverse()
-                        .then(a.0.cmp(&b.0).reverse())
-                });
-
-            if let Some((index, score)) = best {
-                // Accept only a real gain, so floating-point noise cannot make
-                // the sweep loop forever swapping equivalent brackets.
-                if score > current + 1e-12 {
-                    portfolio[slot] = candidates[index];
-                    current = score;
-                    improved = true;
+            // Accept only a real gain, so floating-point noise cannot make the
+            // sweep loop forever swapping equivalent brackets.
+            let mut accept = |offers: &[Picks], slot: &mut Picks| {
+                if let Some((picks, score)) = best_of(pool, offers, &baseline, objective) {
+                    if score > current + 1e-12 {
+                        *slot = picks;
+                        current = score;
+                        improved = true;
+                    }
                 }
-            }
+            };
+            accept(&candidates, &mut portfolio[slot]);
+
+            // Then ask the solver to improve on whatever that settled on. Once
+            // is enough: feeding it its own answer back gained nothing the next
+            // sweep would not find.
+            let mut proposed =
+                objective.proposals(tournament, pool, &forced, &portfolio[slot], &baseline);
+            proposed.retain(|p| seen.insert(p.bits()));
+            accept(&proposed, &mut portfolio[slot]);
         }
 
         if !improved {
@@ -385,12 +479,18 @@ fn polish(
     (portfolio, sweeps)
 }
 
-/// Best-ball score of a portfolio on a pool it was *not* optimized against.
+/// What a portfolio is worth on a pool it was *not* optimized against.
 ///
 /// Optimizing against a finite sample of tournaments will always flatter itself
 /// a little — some of the gain is fitting the sample rather than the model. An
 /// independently seeded pool measures how much of it is real, which is the only
-/// way to tell a better portfolio from a better-overfitted one.
+/// way to tell a better portfolio from a better-overfitted one. For
+/// [`Objective::FirstPlace`] the opponents have to be new as well.
+pub fn evaluate(pool: &ScenarioPool, entries: &[Picks], objective: Objective<'_>) -> f64 {
+    objective.value_of(pool, &pool.prepare_all(entries))
+}
+
+/// [`evaluate`] for best-ball, on a pool sampled for the purpose.
 pub fn holdout_score(
     tournament: &TournamentInfo,
     scoring: &ScoringConfig,
@@ -399,7 +499,7 @@ pub fn holdout_score(
     seed: u64,
 ) -> f64 {
     let holdout = ScenarioPool::new(tournament, size, scoring, seed);
-    holdout.par_best_ball_mean(&holdout.prepare_all(entries))
+    evaluate(&holdout, entries, Objective::BestBall)
 }
 
 #[cfg(test)]
@@ -654,5 +754,104 @@ mod tests {
             plan.best_ball > plan.single_entry,
             "five entries scored no better than one"
         );
+    }
+
+    #[test]
+    fn a_best_ball_proposal_is_never_worse_than_the_entry_it_would_replace() {
+        // It is the exact optimum over the tournaments that entry was carrying,
+        // and everywhere else the rest of the portfolio already does no worse.
+        use rand::rngs::SmallRng;
+        use rand::SeedableRng;
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let p = pool(&t, &scoring);
+        let mut rng = SmallRng::seed_from_u64(77);
+
+        for _ in 0..12 {
+            let incumbent = Picks::sample(&t, &mut rng);
+            let rest = [Picks::sample(&t, &mut rng), Picks::sample(&t, &mut rng)];
+            let mut baseline = vec![0.0f32; p.size()];
+            p.best_ball_into(&p.prepare_all(&rest), &mut baseline);
+
+            let before = Objective::BestBall.value(&p, &p.prepare(&incumbent), &baseline);
+            let proposed =
+                Objective::BestBall.proposals(&t, &p, &[None; NUM_GAMES], &incumbent, &baseline);
+            assert_eq!(proposed.len(), 1);
+            let after = Objective::BestBall.value(&p, &p.prepare(&proposed[0]), &baseline);
+            assert!(after >= before - 1e-6, "{:.4} fell to {:.4}", before, after);
+        }
+    }
+
+    #[test]
+    fn no_replacement_on_offer_improves_a_finished_portfolio() {
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let p = pool(&t, &scoring);
+        let field = competition(&t, &p, 50);
+
+        for objective in [Objective::BestBall, Objective::FirstPlace(&field)] {
+            let plan = optimize_for(&t, &scoring, &p, &LockSet::default(), 3, objective, false);
+            for slot in 0..3 {
+                let mut rest = plan.entries.clone();
+                let entry = rest.remove(slot);
+                let mut baseline = vec![0.0f32; p.size()];
+                p.best_ball_into(&p.prepare_all(&rest), &mut baseline);
+
+                let mut offers = exact_basis(&t, &scoring, &LockSet::default());
+                offers.extend(all_moves().map(|(team, wins)| entry.forced_to_round(&t, team, wins)));
+                offers.extend(objective.proposals(&t, &p, &[None; NUM_GAMES], &entry, &baseline));
+                let (_, best) = best_of(&p, &offers, &baseline, objective).unwrap();
+                assert!(
+                    best <= plan.best_ball + 1e-9,
+                    "{}: entry {} could be improved from {:.6} to {:.6}",
+                    objective.name(),
+                    slot,
+                    plan.best_ball,
+                    best
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_place_portfolio_is_deterministic_and_keeps_its_locks() {
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let p = pool(&t, &scoring);
+        // Nobody would lock this for the money, so nothing but the lock puts it
+        // in a bracket.
+        let underdog = t.teams.iter().find(|x| x.seed == 13).unwrap().team_index;
+        let locks = LockSet::new(vec![TeamLock { team_index: underdog, wins_required: 3 }]);
+
+        let run = || {
+            let field = competition(&t, &p, 50);
+            optimize_for(&t, &scoring, &p, &locks, 3, Objective::FirstPlace(&field), false).entries
+        };
+        let first = run();
+        for entry in &first {
+            assert!(locks.holds(entry), "an entry dropped the lock");
+            crate::bracket::tests::assert_legal(&Bracket::from_picks(&t, entry, Some(&scoring)));
+        }
+        let bits = |entries: &[Picks]| entries.iter().map(|e| e.bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&first), bits(&run()));
+    }
+
+    #[test]
+    fn a_proposal_obeys_locks_whatever_the_scenarios_say() {
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let p = pool(&t, &scoring);
+        let field = competition(&t, &p, 50);
+        let last = t.teams.iter().find(|x| x.seed == 16).unwrap().team_index;
+        let locks = LockSet::new(vec![TeamLock { team_index: last, wins_required: 6 }]);
+        let forced = exact::forced_winners(&t, &locks.locks).unwrap();
+        let incumbent = exact_basis(&t, &scoring, &locks)[0];
+        let baseline = vec![0.0f32; p.size()];
+
+        for objective in [Objective::BestBall, Objective::FirstPlace(&field)] {
+            let proposed = objective.proposals(&t, &p, &forced, &incumbent, &baseline);
+            assert!(!proposed.is_empty());
+            assert!(proposed.iter().all(|picks| locks.holds(picks)), "{}", objective.name());
+        }
     }
 }

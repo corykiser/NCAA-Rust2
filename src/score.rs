@@ -274,6 +274,31 @@ impl ScenarioPool {
         as_row(&self.rows[index * PADDED_GAMES..(index + 1) * PADDED_GAMES])
     }
 
+    /// One bracket's score in every scenario.
+    pub fn scores(&self, candidate: &ScoredPicks) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.size];
+        self.best_ball_into(std::slice::from_ref(candidate), &mut out);
+        out
+    }
+
+    /// `[game][team]`: total weight of the scenarios `team` won `game` in.
+    ///
+    /// With every weight equal this is the advancement probabilities up to a
+    /// constant and sampling noise. Serial, like `mean_score`: the caller has
+    /// several weightings to do at once.
+    pub fn weighted_wins(&self, weights: &[f32]) -> Vec<[f64; NUM_TEAMS]> {
+        debug_assert_eq!(weights.len(), self.size);
+        let mut wins = vec![[0.0f64; NUM_TEAMS]; NUM_GAMES];
+        for (row, &weight) in self.rows.chunks_exact(PADDED_GAMES).map(as_row).zip(weights) {
+            if weight > 0.0 {
+                for (game, by_team) in wins.iter_mut().enumerate() {
+                    by_team[row[game] as usize] += weight as f64;
+                }
+            }
+        }
+        wins
+    }
+
     /// Mean score of one bracket over the whole pool.
     ///
     /// Serial: call this from inside a parallel loop over candidates. Nesting
@@ -425,9 +450,6 @@ pub struct Competition {
     ties: Vec<u32>,
     size: usize,
     replicates: usize,
-    /// Opposing entries per replicate. Reported, not read by the kernel.
-    #[allow(dead_code)]
-    pub opponents: usize,
 }
 
 impl Competition {
@@ -449,24 +471,66 @@ impl Competition {
         total / self.replicates as f64
     }
 
-    /// Mean top opponent score, for reporting.
+    /// How much each scenario hangs on an entry that scored `scores` in it.
+    ///
+    /// Near 1 where the entry finished within `width` points of the best
+    /// opponent, falling to nothing where it won or lost by a lot, and zero
+    /// where `baseline` — the rest of the portfolio — has already won. With
+    /// `losses_only`, scenarios the entry wins count for nothing either.
+    pub fn leverage(
+        &self,
+        scores: &[f32],
+        baseline: &[f32],
+        width: f32,
+        losses_only: bool,
+    ) -> Vec<f32> {
+        debug_assert_eq!(scores.len(), self.size);
+        let mut weights = vec![0.0f32; self.size];
+        for replicate in 0..self.replicates {
+            let tops = &self.best[replicate * self.size..(replicate + 1) * self.size];
+            for (s, weight) in weights.iter_mut().enumerate() {
+                let margin = scores[s] - tops[s];
+                if baseline[s] > tops[s] || (losses_only && margin > 0.0) {
+                    continue;
+                }
+                let z = margin / width;
+                *weight += (-z * z).exp();
+            }
+        }
+        weights
+    }
+
+    /// Mean top opponent score.
     pub fn mean_top_score(&self) -> f64 {
         self.best.iter().map(|&v| v as f64).sum::<f64>() / self.best.len() as f64
     }
 }
 
+/// Consecutive scenarios that share one sampled field.
+///
+/// Your real opponents are one unknown set of brackets, so the search has to win
+/// against opponents in general. Give it the same few fields for the whole pool
+/// and it tunes itself to those particular brackets, however many tournaments
+/// it plays them in: going from 10,000 to 60,000 gained nothing until the
+/// fields were redrawn as well. Anywhere from 50 to 1,000 scenarios per field
+/// measured the same, and drawing a field is not free, so this is not smaller.
+const SCENARIOS_PER_FIELD: usize = 200;
+
 impl ScenarioPool {
-    /// Score a sampled public field down to per-scenario order statistics.
+    /// Score sampled public fields down to per-scenario order statistics.
     ///
-    /// `draw(replicate, index)` supplies one opposing entry. Cost is
-    /// `replicates * opponents * scenarios` row scores, paid once — after which
-    /// every candidate evaluation is `O(replicates)` per scenario, the same
-    /// shape as the best-ball baseline.
+    /// Each scenario is played against `replicates` independent fields of
+    /// `opponents` entries, and new ones are drawn every
+    /// [`SCENARIOS_PER_FIELD`]. `draw(field, index)` supplies one entry; it must
+    /// depend on nothing but its arguments, because fields are built in
+    /// parallel. Cost is `replicates * opponents * scenarios` row scores, paid
+    /// once — after which every candidate evaluation is `O(replicates)` per
+    /// scenario, the same shape as the best-ball baseline.
     pub fn competition(
         &self,
         replicates: usize,
         opponents: usize,
-        mut draw: impl FnMut(usize, usize) -> Picks,
+        draw: impl Fn(usize, usize) -> Picks + Sync,
     ) -> Competition {
         assert!(replicates > 0 && opponents > 0);
 
@@ -474,18 +538,16 @@ impl ScenarioPool {
         let mut ties = vec![0u32; replicates * self.size];
 
         for replicate in 0..replicates {
-            let field: Vec<ScoredPicks> = (0..opponents)
-                .map(|i| self.prepare(&draw(replicate, i)))
-                .collect();
-
             let offset = replicate * self.size;
-            let rows = chunk_rows(self.size);
             best[offset..offset + self.size]
-                .par_chunks_mut(rows)
-                .zip(ties[offset..offset + self.size].par_chunks_mut(rows))
+                .par_chunks_mut(SCENARIOS_PER_FIELD)
+                .zip(ties[offset..offset + self.size].par_chunks_mut(SCENARIOS_PER_FIELD))
                 .enumerate()
                 .for_each(|(block, (best_block, ties_block))| {
-                    let first = block * rows;
+                    let field: Vec<ScoredPicks> = (0..opponents)
+                        .map(|i| self.prepare(&draw(block * replicates + replicate, i)))
+                        .collect();
+                    let first = block * SCENARIOS_PER_FIELD;
                     for (i, (top, count)) in
                         best_block.iter_mut().zip(ties_block.iter_mut()).enumerate()
                     {
@@ -512,7 +574,6 @@ impl ScenarioPool {
             ties,
             size: self.size,
             replicates,
-            opponents,
         }
     }
 
@@ -721,5 +782,76 @@ mod tests {
             sampled,
             solution.expected_value
         );
+    }
+
+    #[test]
+    fn opponents_are_redrawn_through_the_pool_and_reduced_exactly() {
+        // Against the definition: which field a scenario faces, the best score
+        // in it, and how many entries posted that score.
+        let (t, _, p) = pool(SCENARIOS_PER_FIELD * 2 + 7);
+        const REPLICATES: usize = 3;
+        const OPPONENTS: usize = 9;
+        let draw = |field: usize, i: usize| {
+            Picks::sample(&t, &mut SmallRng::seed_from_u64((field * 1_000 + i) as u64))
+        };
+        let c = p.competition(REPLICATES, OPPONENTS, draw);
+
+        for scenario in 0..p.size() {
+            for replicate in 0..REPLICATES {
+                let field = scenario / SCENARIOS_PER_FIELD * REPLICATES + replicate;
+                let scores: Vec<f32> = (0..OPPONENTS)
+                    .map(|i| row_score(&p.prepare(&draw(field, i)), p.row(scenario)))
+                    .collect();
+                let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let at = replicate * p.size() + scenario;
+                assert_eq!(c.best[at], top, "scenario {} field {}", scenario, field);
+                assert_eq!(c.ties[at] as usize, scores.iter().filter(|&&s| s == top).count());
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_wins_price_a_bracket_the_way_the_kernel_scores_it() {
+        // This is what makes a weighted average score linear in the picks, and
+        // so something the exact solver can maximize.
+        let (t, _, p) = pool(3_000);
+        let mut rng = SmallRng::seed_from_u64(5);
+        let weights: Vec<f32> = (0..p.size()).map(|s| (s % 4) as f32 * 0.5).collect();
+        let wins = p.weighted_wins(&weights);
+
+        for _ in 0..20 {
+            let picks = Picks::sample(&t, &mut rng);
+            let direct: f64 = p
+                .scores(&p.prepare(&picks))
+                .iter()
+                .zip(&weights)
+                .map(|(&score, &weight)| score as f64 * weight as f64)
+                .sum();
+            let priced: f64 = (0..NUM_GAMES)
+                .map(|g| {
+                    let team = picks.winners()[g];
+                    p.points().get(ROUND_OF[g], team) as f64 * wins[g][team as usize]
+                })
+                .sum();
+            assert!((direct - priced).abs() < 1e-6 * direct.max(1.0), "{} vs {}", direct, priced);
+        }
+    }
+
+    #[test]
+    fn leverage_is_where_the_result_could_still_change() {
+        let c = Competition { best: vec![100.0; 5], ties: vec![1; 5], size: 5, replicates: 1 };
+        // Level, just behind, just ahead, far behind, and level but already won
+        // by another entry.
+        let scores = [100.0, 95.0, 105.0, 20.0, 100.0];
+        let others = [0.0, 0.0, 0.0, 0.0, 101.0];
+
+        let w = c.leverage(&scores, &others, 10.0, false);
+        assert_eq!(w[0], 1.0);
+        assert!(w[1] > 0.5 && w[1] < 1.0 && w[1] == w[2], "{:?}", w);
+        assert!(w[3] < 1e-6, "{:?}", w);
+        assert_eq!(w[4], 0.0);
+
+        let losses = c.leverage(&scores, &others, 10.0, true);
+        assert_eq!((losses[1], losses[2]), (w[1], 0.0));
     }
 }

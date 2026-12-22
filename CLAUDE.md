@@ -35,9 +35,10 @@ cargo run --release -- --source csv     # Frozen 2023 FiveThirtyEight snapshot
 # Generate portfolio of diverse brackets
 cargo run --release -- --portfolio 5 --portfolio-strategy exact-basis
 
-# Optimize P(finish first) against the real public field instead of raw points
-cargo run --release -- --tournament-year 2027 --portfolio 3 \
-    --objective first-place --fetch-picks 2027 --pool-entries 200
+# Portfolios maximize P(finish first) against the real public field. Say how
+# big the pool is, or ask for raw points
+cargo run --release -- --tournament-year 2027 --portfolio 3 --pool-entries 200
+cargo run --release -- --tournament-year 2027 --portfolio 3 --objective best-ball
 cargo run --release -- --portfolio 5 --portfolio-strategy ga-whole
 cargo run --release -- --portfolio 5 --portfolio-strategy ga-sequential
 cargo run --release -- --portfolio 5 --portfolio-strategy annealing
@@ -72,7 +73,7 @@ cargo test test_expected_score
 3. **Tournament Setup** (`ncaa_bracket.rs`, `ingest.rs`): Read the NCAA's published bracket, then create `TournamentInfo` with 64 teams organized by region and seed
 4. **Bracket Simulation** (`bracket.rs`): Generate brackets using Monte Carlo simulation with probability-weighted outcomes
 5. **Optimization** (`exact.rs`, `ga.rs`, `anneal.rs`, `pool.rs`): the single bracket is solved exactly; the heuristics remain for portfolios and for comparison
-6. **Portfolio Generation** (`optimize.rs`, `portfolio.rs`): build multi-entry portfolios that maximize expected best-ball payout
+6. **Portfolio Generation** (`optimize.rs`, `portfolio.rs`): build multi-entry portfolios that maximize the chance of finishing first, or expected best-ball score
 
 ### Key Structs
 
@@ -101,10 +102,10 @@ scanning. Parallelism is kept to **one level** — see `src/score.rs`.
 | `--batch-size` | 1000 | Monte Carlo simulations per scoring (legacy mode) |
 | `--portfolio` | - | Number of brackets to generate |
 | `--portfolio-strategy` | exact-basis | Strategy: exact-basis, ga-whole, ga-sequential, annealing, champion, diverse |
-| `--objective` | best-ball | What to maximize: best-ball, first-place (exact-basis only) |
+| `--objective` | first-place | What to maximize: first-place (exact-basis only), best-ball. The other strategies default to best-ball and reject first-place |
 | `--pool-entries` | 100 | Total entries in your pool, including yours |
-| `--field-replicates` | 8 | Independent draws of the opposing field to average over |
-| `--fetch-picks` | - | Pull ESPN pick rates for a tournament year and cache them |
+| `--field-replicates` | 4 | Fields of opponents each simulated tournament is played against |
+| `--fetch-picks` | - | Stop if ESPN has no pick rates for this year, instead of guessing at the public |
 | `--pick-popularity` | - | JSON file of public pick rates |
 | `--chalk-tilt` | 1.6 | Favourite bias of the fallback public model |
 | `--diversity-weight` | 5.0 | Weight for bracket diversity (legacy strategies) |
@@ -116,7 +117,7 @@ scanning. Parallelism is kept to **one level** — see `src/score.rs`.
 | `--optimization-mode` | exact | Single bracket mode: exact, ga, hybrid, legacy |
 | `--allow-partial-data` | false | Proceed despite missing/incomplete game data |
 | `--population-size` | - | Override GA population size |
-| `--pool-size` | - | Override simulation pool size |
+| `--pool-size` | 60000 / 10000 | Simulated tournaments: exact-basis / everything else |
 | `--smart-mutation` | - | Override smart mutation setting |
 | `-v, --verbose` | false | Verbose output during optimization |
 
@@ -140,12 +141,15 @@ ga:
   smart_mutation_rate: 0.8
 
 simulation:
-  pool_size: 10000
+  # pool_size: 60000   # unset, exact-basis uses 60000 and the heuristics 10000
 
 portfolio:
   num_brackets: 5
-  best_ball: true
 ```
+
+The committed `config.yaml` loads on every run from the repository, so a value
+written there overrides the default everywhere. A test keeps it, and the
+generated sample, equal to the defaults.
 
 Generate a sample config: `cargo run -- --generate-config > config.yaml`
 
@@ -243,8 +247,9 @@ Rules for anything touching this file:
 ## Portfolio Optimization (`src/optimize.rs`)
 
 Best-ball payout `E_s[max_i score(b_i, s)]` has a maximum inside an expectation:
-no closed form, and none of the linearity the single-bracket DP exploits. Two
-structural facts do most of the work anyway.
+no closed form, and none of the linearity the single-bracket DP exploits.
+Finishing first is a threshold on top of that. Three structural facts do most of
+the work anyway.
 
 **Conditional optimality.** The reason to enter a second bracket is to cover an
 outcome the first one misses, and the best cover for "team X wins it all" is the
@@ -255,24 +260,50 @@ bet it represents.
 **Separability under freezing.** With every entry but one fixed, their
 per-scenario best is a constant vector, so evaluating a replacement costs one
 bracket's scoring rather than the portfolio's. That makes an exhaustive
-coordinate sweep affordable, and every accepted swap raises best-ball by
+coordinate sweep affordable, and every accepted swap raises the objective by
 construction, so it converges.
+
+**A weighted average score is still linear.** Those neighbourhoods change one
+team's path at a time. `Objective::proposals` changes all 63 games at once: it
+weights the scenarios by how much this entry could change the result
+(`Competition::leverage`), and `exact::solve_for` returns the best bracket for
+exactly those scenarios. Under best-ball the weights are 1 where the entry is the
+portfolio's best and 0 elsewhere, and the proposal provably never scores worse
+than the entry. For first place it is a heuristic at several widths, scored like
+any other candidate.
 
 This is a strong local optimum, not the global one — nothing tractable gives the
 global optimum here. It is deterministic, and beats the GAs on held-out score at
 every portfolio size.
 
-`holdout_score` re-scores a finished portfolio on an independently seeded pool.
-Report it: some of any in-sample gain is fitting the sample.
+`evaluate` re-scores a finished portfolio on a pool, and for first place on
+opponents, that it was not built on. Report that: some of any in-sample gain is
+fitting the sample. `bench contrarian` and `bench sweep` do.
+
+What was tried on 3 entries in a 100-person pool, held out over several seeds,
+so that it does not get re-proposed. The search before this one won 12.5% of the
+time, this one wins 12.9%, and the most expensive search tried won 13.0%.
+
+- **Evolution and policy search** (the cross-entropy method, standing in for RL)
+  from scratch: 12.8%. Evolution started from the finished portfolio: no better.
+- **An explicit bonus for being different**: nothing at small weights, and a
+  large one took the win rate to 8.7%. Difference is what a good portfolio looks
+  like, not what makes it good; finishing first already pays nothing for a
+  scenario another entry has won.
+- **Two-team moves** on top of the solver's proposals: at most 0.02 points for a
+  third more time, or 0.05 for four times as much. **Asking the solver to
+  improve its own proposal**: nothing.
+- **Weighting second and third prizes**: under 1% of the payout.
 
 ## Objectives (`Objective` in `src/optimize.rs`)
 
 Two, and the difference is the whole ballgame for a real pool.
 
+- `FirstPlace` — expected share of first place against a sampled public field.
+  Right when the pool pays the top finisher, which is most pools, so it is the
+  default.
 - `BestBall` — expected best-ball score. Right only when the payout is linear
   in points.
-- `FirstPlace` — expected share of first place against a sampled public field.
-  Right when the pool pays the top finisher.
 
 Both reduce a portfolio to one number per scenario (its best entry's score) and
 differ only in what they do with it, so greedy selection and coordinate ascent
@@ -283,11 +314,20 @@ Ties are what make `FirstPlace` interesting: finishing level with `n` other
 entries is worth `1/(n+1)`, so a champion a fifth of the field also picked is
 heavily discounted. Dropping the tie term collapses the whole contrarian effect.
 
+Opponents are redrawn every `SCENARIOS_PER_FIELD` scenarios, not fixed for the
+run. Neither that nor a bigger pool does much alone — with 3 entries in a
+100-person pool, 12.68% held out for 10,000 scenarios and eight fixed fields,
+12.74% with redrawing, 12.61% with 60,000 scenarios instead — and 12.88% with
+both. The search tunes itself to whichever of the two is in short supply.
+
 ## The Opposing Field (`src/field.rs`)
 
 ESPN's Tournament Challenge publishes, per round and per team, the share of
 entries picking that team to survive — `fetch_espn` pulls all six rounds and
-caches to `data/picks_{year}.json`. In 2023, 18.9% of 18.9M entries picked
+caches to `data/picks_{year}.json`. First-place runs fetch it unasked; only
+`--fetch-picks` makes its absence an error. The year is the season being rated,
+`--sample-bracket` included: pairing the 2024 public with another season's
+ratings claimed an 81% chance of winning. In 2023, 18.9% of 18.9M entries picked
 Alabama to win it all.
 
 Those are **marginals**, not a joint distribution. `sample_entry` reconstructs
@@ -308,7 +348,9 @@ Atlantic", "Connecticut", "Texas A&M-Corpus Christi" — 11 of 64 mismatched in
 the names that are unambiguous *within their seed* (only 4-6 candidates), lets
 those vote on which source region is which tournament region, and then places
 every remaining team exactly. Do not replace this with fuzzy name matching; a
-silent wrong match corrupts the opponent model invisibly.
+silent wrong match corrupts the opponent model invisibly. Each round's shares
+must also add up to its number of survivors: a half-published round would
+otherwise read as a public that picks at random.
 
 ## Binary Encoding
 
@@ -364,8 +406,12 @@ effect.
   straightforward `f64` scorer on every pair in a sample, and the parallel and
   serial reductions agree to the last bit.
 - **Portfolio monotonicity**: more entries never score worse, a one-entry
-  portfolio is the exact optimum, the local search never loses ground, and the
-  result is identical across repeated runs.
+  portfolio is the exact optimum, the local search never loses ground, no
+  replacement on offer improves a finished portfolio, and the result is identical
+  across repeated runs.
+- **Solver proposals**: the DP matches brute force for arbitrary pick values, a
+  best-ball proposal never scores below the entry it would replace, and locks
+  hold in every proposal.
 - **Win probability**: it stays in `[0, 1]`, rises with entries, sits near a
   coin flip against a single opponent, and optimizing it beats the
   expected-score bracket at actually finishing first.
@@ -545,4 +591,6 @@ API responses are cached in `./data/` directory:
   and every team has an NCAA id; otherwise refetched, and kept in case that
   fails.
 - `poll_{year}.json`: Preseason AP poll. Never refetched; it cannot change.
-- `picks_{year}.json`: ESPN public pick rates (see `src/field.rs`)
+- `picks_{year}.json`: ESPN public pick rates (see `src/field.rs`). Kept for good
+  once ESPN says entries have closed; until then refetched on every run, with the
+  cached copy used if that fails

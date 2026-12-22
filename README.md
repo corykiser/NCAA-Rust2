@@ -9,7 +9,7 @@ portfolios.
 - **Exact single-bracket solver**: the highest-expected-value bracket, proven optimal, in milliseconds
 - **Free data sources, no API keys**: BartTorvik season game logs, the NCAA's own API, or ESPN
 - **Genetic Algorithm Optimization**: Population-based evolution with Team-Round mutation and crossover
-- **Portfolio Optimization**: Generate diverse bracket portfolios optimized for best-ball scoring
+- **Portfolio Optimization**: Enter several brackets that cover for each other, built to finish first in your pool
 - **Monte Carlo Simulation**: Score brackets against thousands of simulated tournament outcomes
 - **Configurable Scoring**: Support for various scoring systems (per-round points, seed bonuses)
 - **Team locks**: pin any team to any round, honored exactly and preserved through optimization
@@ -66,17 +66,20 @@ form.
 ### Portfolio Modes (`--portfolio-strategy`)
 
 1. **Exact basis + coordinate ascent** (`--portfolio-strategy exact-basis`, default)
-   - Maximizes either expected best-ball score or, with `--objective
-     first-place`, `P(one of my entries finishes first)` against the rest of
-     the pool — see [Objectives](#objectives)
+   - Maximizes `P(one of my entries finishes first)` against the rest of the
+     pool or, with `--objective best-ball`, expected best-ball score — see
+     [Objectives](#objectives)
    - Builds every bracket that is exactly optimal subject to one extra
      advancement requirement — 384 constrained solves, a few milliseconds — and
-     greedily selects the entries that add most to best-ball
+     greedily selects the entries that add most to the portfolio
    - Then sweeps entries one at a time, replacing each with the best alternative
-     the neighbourhood offers, until nothing improves
-   - Deterministic, and the strongest of these by held-out best-ball score
-   - Also reports a held-out score on an independently drawn scenario pool, so
-     you can see how much of the gain is real rather than fitted to the sample
+     on offer, until nothing improves. Besides those brackets and every one-team
+     change, the exact solver proposes some of its own: the best bracket over
+     just the tournaments where that entry could still change the result
+   - Deterministic, and the strongest of these on held-out tournaments
+   - Also reports a held-out figure, from tournaments and opponents the search
+     never saw, so you can see how much of the gain is real rather than fitted
+     to the sample
 
 2. **Whole Portfolio GA** (`--portfolio-strategy ga-whole`)
    - Evolves entire portfolios as individuals
@@ -106,54 +109,66 @@ slice of the field. In 2023, 18.9% of ESPN's 18.9 million entries picked Alabama
 to win it all: being right about Alabama meant splitting first place with three
 and a half million people.
 
-`--objective first-place` optimizes the thing you actually care about. It needs
-a model of the competition, which comes from published pick rates:
+So `--portfolio` optimizes for finishing first unless you say otherwise. Tell it
+how big your pool is; it assumes 100 entries, yours included:
 
 ```bash
-# Fetch ESPN's pick rates and optimize for winning a 200-person pool
-cargo run --release -- --tournament-year 2027 --portfolio 3 \
-    --objective first-place --fetch-picks 2027 --pool-entries 200
+# Three brackets for a 200-person pool
+cargo run --release -- --tournament-year 2027 --portfolio 3 --pool-entries 200
+
+# One bracket for the same pool. (Without --portfolio you get the bracket with
+# the highest expected score instead.)
+cargo run --release -- --tournament-year 2027 --portfolio 1 --pool-entries 200
+
+# A pool that pays by points rather than by place
+cargo run --release -- --tournament-year 2027 --portfolio 3 --objective best-ball
 ```
 
+This is also what makes several brackets hedge each other. An entry earns
+nothing in a tournament another of yours has already won, so the second and
+third are chosen for the outcomes the first one misses.
+
 Against the real 2023 ESPN field, scoring each portfolio by how often it
-actually finishes first (`cargo run --release --bin bench -- contrarian`):
+actually finishes first in tournaments, and against opponents, that none of them
+was built on (`cargo run --release --bin bench -- contrarian`):
 
 | Pool size | Entries | EV-optimal | Best-ball | First-place | vs EV |
 |---:|---:|---:|---:|---:|---:|
-| 20 | 1 | 15.900% | 15.743% | **16.912%** | 1.06x |
-| 100 | 1 | 4.518% | 4.392% | **5.162%** | 1.14x |
-| 100 | 3 | 4.560% | 10.920% | **12.794%** | 2.81x |
-| 1,000 | 3 | 0.851% | 1.565% | **2.495%** | 2.93x |
-| 10,000 | 3 | 0.125% | 0.212% | **0.534%** | 4.28x |
+| 20 | 1 | 17.327% | 17.096% | **17.869%** | 1.03x |
+| 100 | 1 | 4.411% | 4.307% | **5.104%** | 1.16x |
+| 100 | 3 | 4.492% | 11.348% | **12.914%** | 2.88x |
+| 1,000 | 3 | 0.802% | 1.654% | **2.580%** | 3.22x |
+| 10,000 | 3 | 0.144% | 0.226% | **0.467%** | 3.25x |
 
 Two things to read off it. **Pool size decides how contrarian to be**: in a
-20-person pool the expected-score bracket is nearly optimal, and by 10,000
-entrants optimizing for first place wins over four times as often. And the
-**expected score you give up is trivial** — the winning entries above sacrifice
-2 to 12 points of expected score out of ~233 to multiply their win rate.
+20-person pool the expected-score bracket is nearly optimal, and by 1,000
+entrants optimizing for first place wins over three times as often. And the
+**expected score you give up is small** — the winning entries above sacrifice at
+most 15 points of expected score out of ~233 to multiply their win rate.
 
 At one entry in a 100-person pool the objective already changes the champion,
 from Houston (the expected-score optimum, and a popular pick) to Gonzaga.
 
 **Where the opponent model comes from.** ESPN's Tournament Challenge publishes,
 for every round and all 64 teams, the share of entries picking that team to
-survive — `--fetch-picks <year>` pulls it and caches it under `./data/`. Those
-are marginals, not whole brackets, so `field.rs` reconstructs a joint
-distribution: walking the bracket, an entry advances a team with probability
-proportional to its *conditional* advance rate, which reproduces the published
-marginals while producing legal brackets. Supply your own numbers with
-`--pick-popularity <file.json>` (same schema as the cache), or, with no data at
-all, fall back to `--chalk-tilt` — a model of a public that picks chalkier than
-the ratings justify. The fallback is a shape, not data; fetch the real numbers
-if you can, because how concentrated the public is on the favourite is the
-single biggest input to this objective.
+survive. They are fetched for you, refreshed on each run until entries close,
+and cached under `./data/`. Those are marginals, not whole brackets, so
+`field.rs` reconstructs a joint distribution: walking the bracket, an entry
+advances a team with probability proportional to its *conditional* advance rate,
+which reproduces the published marginals while producing legal brackets. Supply
+your own numbers with `--pick-popularity <file.json>` (same schema as the
+cache). If ESPN has nothing for that year the run says so and falls back to
+`--chalk-tilt` — a model of a public that picks chalkier than the ratings
+justify. The fallback is a shape, not data, and how concentrated the public is
+on the favourite is the single biggest input to this objective; `--fetch-picks
+<year>` stops instead of guessing.
 
-**Limits.** The competition is simulated directly — `--pool-entries` opposing
-brackets, drawn `--field-replicates` times so the answer does not depend on one
-arbitrary guess at who you are playing. That is exact for realistic pools and
-gets slow for pools of more than a few tens of thousands. Optimizing for first
-place also leans much harder on the rating model being right than maximizing
-expected score does.
+**Limits.** The competition is simulated directly: `--pool-entries` brackets,
+and new ones throughout the simulation, so the answer does not depend on one
+arbitrary guess at who you are playing. That takes a few seconds for three
+entries in a pool of 100 or 1,000, and about half a minute for ten entries or a
+pool of 10,000. Optimizing for first place also leans much harder on the rating
+model being right than maximizing expected score does.
 
 ## Installation
 
@@ -168,8 +183,11 @@ cargo build --release
 ### Basic Usage
 
 ```bash
-# Generate a 5-bracket portfolio (exact basis + coordinate ascent, the default)
-cargo run --release -- --portfolio 5 --portfolio-strategy ga-whole --generations 200 --pool-size 10000
+# Generate a 5-bracket portfolio for a 50-person pool
+cargo run --release -- --portfolio 5 --pool-entries 50
+
+# The same with a genetic algorithm, which maximizes best-ball score
+cargo run --release -- --portfolio 5 --portfolio-strategy ga-whole --generations 200
 
 # Generate using sequential optimization
 cargo run --release -- --portfolio 5 --portfolio-strategy ga-sequential --generations 200 --pool-size 10000
@@ -242,8 +260,8 @@ regardless, and all are also free:
   Four pairing. Fetched automatically, for `--tournament-year` or the
   tournament that ends the season.
 - **The preseason AP poll**: `sports.core.api.espn.com`, for the default ratings.
-- **The opposing pool**: ESPN Tournament Challenge pick rates, via
-  `--fetch-picks {year}` (see [Objectives](#objectives)).
+- **The opposing pool**: ESPN Tournament Challenge pick rates, for portfolios
+  that aim to finish first (see [Objectives](#objectives)).
 
 Schools are matched between feeds on the NCAA's id for them, not on their
 names, which every feed abbreviates differently (`src/team_ids.csv`).
@@ -269,9 +287,9 @@ cargo run --release -- --elo-only   # alias: --ratings-only
 # Selection Sunday onward: the real field, once the NCAA publishes it
 cargo run --release -- --tournament-year 2027
 
-# With the public's picks, optimizing for actually winning your pool
+# Three entries, optimized for actually winning a 200-person pool
 cargo run --release -- --tournament-year 2027 --portfolio 3 \
-    --objective first-place --fetch-picks 2027 --pool-entries 200
+    --pool-entries 200
 ```
 
 The season and the tournament year are one choice: give either and the other
@@ -302,12 +320,14 @@ First Four games of the 68-team years.
 | `--optimization-mode` | `exact`, `ga`, `hybrid`, or `legacy` (single bracket) | `exact` |
 | `--portfolio N` | Number of brackets to generate | - |
 | `--portfolio-strategy` | `exact-basis`, `ga-whole`, `ga-sequential`, `annealing`, `champion`, `diverse` | `exact-basis` |
+| `--pool-entries N` | Everyone in your pool, you included | 100 |
+| `--objective` | `first-place`, or `best-ball` if your pool pays by points | `first-place` |
 | `--tournament-year` | Tournament to fill in; also selects its season | Current season's |
 | `--season` | Season to rate teams on, e.g. `2026-2027` | `--tournament-year`'s |
 | `--sample-bracket` | Use the 2024 field as a stand-in before the bracket is out | false |
 | `--lock-team` | Pin a team to a round, e.g. `"Duke:FinalFour"` (repeatable) | - |
 | `--generations N` | GA generations per optimization | 200 |
-| `--pool-size N` | Number of Monte Carlo scenarios | 10000 |
+| `--pool-size N` | Number of Monte Carlo scenarios | 60000 for `exact-basis`, else 10000 |
 | `--ratings` | Rating model: `adjusted`, `elo`, or `seed` | `adjusted` |
 | `--source` | Where game results come from: `torvik`, `ncaa`, `espn`, or `csv` | `torvik` |
 | `--allow-partial-data` | Proceed despite missing game data (see below) | false |
@@ -378,7 +398,7 @@ ga:
   tournament_size: 3
 
 simulation:
-  pool_size: 10000
+  pool_size: 60000   # leave out for a default that suits the strategy
 ```
 
 ## Architecture
@@ -392,7 +412,7 @@ src/
 ├── bracket.rs       # Bracket representation and scoring
 ├── picks.rs         # Compact bracket the optimizers work on: 63 winners + 63 bits
 ├── score.rs         # Scenario pool and the branchless SIMD scoring kernels
-├── optimize.rs      # Portfolio construction: exact basis, greedy, coordinate ascent
+├── optimize.rs      # Portfolio construction: exact basis, greedy, coordinate ascent, solver proposals
 ├── field.rs         # The rest of the pool: public pick rates and opponent sampling
 ├── ga.rs            # Genetic algorithm (MonteCarloScenarios, TeamRoundMutator, LockSet)
 ├── ingest.rs        # Data loading, field validation, team ratings
@@ -467,10 +487,10 @@ generations.
 
 | Entries | `exact-basis` | `ga-whole` | `ga-sequential` |
 |---:|---:|---:|---:|
-| 1 | **233.31** (0.1 s) | 231.94 (3.4 s) | 232.27 (2.4 s) |
-| 3 | **276.70** (2.8 s) | 276.56 (8.7 s) | 274.52 (7.4 s) |
-| 5 | **296.56** (5.0 s) | 295.34 (13.9 s) | 292.76 (12.4 s) |
-| 10 | **323.23** (10.2 s) | 319.93 (26.7 s) | 321.26 (24.8 s) |
+| 1 | **233.31** (0.2 s) | 231.94 (3.0 s) | 232.03 (2.3 s) |
+| 3 | **277.30** (2.4 s) | 276.56 (5.7 s) | 274.42 (8.7 s) |
+| 5 | **296.43** (3.6 s) | 295.34 (8.7 s) | 292.62 (16.3 s) |
+| 10 | **323.32** (8.4 s) | 319.93 (16.6 s) | 320.03 (29.5 s) |
 
 Reproduce with `cargo run --release --bin bench -- quality`.
 

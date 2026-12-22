@@ -848,7 +848,7 @@ impl SequentialPortfolioOptimizer {
     ) -> Vec<Bracket> {
         let scenarios = MonteCarloScenarios::announced(
             tournament,
-            self.config.simulation.pool_size,
+            self.config.simulation.heuristic_pool_size(),
             &self.scoring_config,
         );
         let pool = &scenarios.pool;
@@ -940,7 +940,7 @@ impl HybridOptimizer {
     pub fn optimize_single(&self, tournament: &TournamentInfo, verbose: bool) -> Bracket {
         let scenarios = MonteCarloScenarios::announced(
             tournament,
-            self.config.simulation.pool_size,
+            self.config.simulation.heuristic_pool_size(),
             &self.scoring_config,
         );
         let pool = &scenarios.pool;

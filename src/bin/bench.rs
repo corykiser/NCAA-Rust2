@@ -298,22 +298,11 @@ fn entry_count_sweep(t: &TournamentInfo, scoring: &ScoringConfig) {
             field::PickPopularity::chalk(t, 1.6)
         }
     };
-    let public = &public;
-
-    let draw = |salt: u64| {
-        move |replicate: usize, i: usize| {
-            let mut rng = SmallRng::seed_from_u64(
-                salt ^ ((replicate as u64) << 40)
-                    ^ (i as u64).wrapping_mul(0x9E3779B97F4A7C15),
-            );
-            public.sample_entry(t, &mut rng)
-        }
-    };
 
     // The competition does not change as your entry count does, so each field
     // is sampled and reduced to per-scenario order statistics once.
-    let training_field = train.competition(REPLICATES, OPPONENTS, draw(0x5EED));
-    let holdout_field = test.competition(TEST_REPLICATES, OPPONENTS, draw(0xA11CE));
+    let training_field = public.competition(t, &train, REPLICATES, OPPONENTS, 0x5EED);
+    let holdout_field = public.competition(t, &test, TEST_REPLICATES, OPPONENTS, 0xA11CE);
 
     eprintln!(
         "field: {}, {} opposing entries; train {} scenarios x {} draws; test {} x {}",
@@ -371,11 +360,14 @@ fn entry_count_sweep(t: &TournamentInfo, scoring: &ScoringConfig) {
 /// Scores three portfolios by how often they finish first against the real 2023
 /// ESPN public field, across pool sizes: the exact expected-score optimum, a
 /// best-ball-optimized portfolio, and one optimized for first place directly.
+/// All three are scored on tournaments and opponents none of them was built on.
 fn contrarian_experiment(t: &TournamentInfo, scoring: &ScoringConfig) {
-    const SCENARIOS: usize = 40_000;
-    const REPLICATES: usize = 8;
+    const SCENARIOS: usize = 60_000;
+    const REPLICATES: usize = 4;
+    const TEST_SCENARIOS: usize = 200_000;
 
     let pool = ScenarioPool::new(t, SCENARIOS, scoring, 1);
+    let test = ScenarioPool::new(t, TEST_SCENARIOS, scoring, 0xDEC0DE);
     let locks = ga::LockSet::default();
 
     let public = match field::fetch_espn(2023, "./data")
@@ -407,25 +399,20 @@ fn contrarian_experiment(t: &TournamentInfo, scoring: &ScoringConfig) {
 
     for (entrants, entries) in [(20usize, 1usize), (100, 1), (100, 3), (1_000, 3), (10_000, 3)] {
         let opponents = entrants.saturating_sub(entries).max(1);
-        let competition = pool.competition(REPLICATES, opponents, |replicate, i| {
-            let mut rng = SmallRng::seed_from_u64(
-                0xF1E1D_u64 ^ ((replicate as u64) << 40) ^ (i as u64).wrapping_mul(0x9E3779B97F4A7C15),
-            );
-            public.sample_entry(t, &mut rng)
-        });
+        let competition = public.competition(t, &pool, REPLICATES, opponents, 0xF1E1D);
+        let strangers = public.competition(t, &test, 1, opponents, 0xA11CE);
+        let win_rate = |entries: &[Picks]| {
+            optimize::evaluate(&test, entries, optimize::Objective::FirstPlace(&strangers))
+        };
 
         // The EV-optimal bracket, repeated to fill the entry slots it is
         // allowed — the naive multi-entry version of "just play the best one".
-        let ev_entries = vec![ev_picks; entries];
-        let mut profile = vec![0.0f32; pool.size()];
-        pool.best_ball_into(&pool.prepare_all(&ev_entries), &mut profile);
-        let ev_win = pool.mean_win_share(&profile, &competition);
+        let ev_win = win_rate(&vec![ev_picks; entries]);
 
         let bb = optimize::optimize_for(
             t, scoring, &pool, &locks, entries, optimize::Objective::BestBall, false,
         );
-        pool.best_ball_into(&pool.prepare_all(&bb.entries), &mut profile);
-        let bb_win = pool.mean_win_share(&profile, &competition);
+        let bb_win = win_rate(&bb.entries);
 
         let fp = optimize::optimize_for(
             t,
@@ -436,6 +423,7 @@ fn contrarian_experiment(t: &TournamentInfo, scoring: &ScoringConfig) {
             optimize::Objective::FirstPlace(&competition),
             false,
         );
+        let fp_win = win_rate(&fp.entries);
 
         println!(
             "{:>6}  {:>7}  {:>11.3}%  {:>11.3}%  {:>11.3}%   {:>5.2}x",
@@ -443,8 +431,8 @@ fn contrarian_experiment(t: &TournamentInfo, scoring: &ScoringConfig) {
             entries,
             ev_win * 100.0,
             bb_win * 100.0,
-            fp.best_ball * 100.0,
-            fp.best_ball / ev_win,
+            fp_win * 100.0,
+            fp_win / ev_win,
         );
 
         let champions: Vec<String> = fp
@@ -630,7 +618,7 @@ fn quality_shootout(t: &TournamentInfo, scoring: &ScoringConfig) {
             {
                 let mut c = Config::default();
                 c.ga = ga_settings(100, 200);
-                c.simulation.pool_size = TRAIN;
+                c.simulation.pool_size = Some(TRAIN);
                 c
             },
             *scoring,

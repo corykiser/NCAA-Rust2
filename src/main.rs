@@ -31,7 +31,6 @@ use ga::{
 };
 use field::PickPopularity;
 use portfolio::{AdvancementRound, BracketConstraint, BracketPortfolio, ConstrainedBracketBuilder};
-use rand::SeedableRng;
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -60,7 +59,8 @@ enum RatingModel {
 #[derive(Debug, Clone, ValueEnum)]
 enum PortfolioStrategy {
     /// Greedy selection over exactly-optimal conditional brackets, then
-    /// coordinate-ascent polish. Deterministic and strongest by best-ball.
+    /// coordinate-ascent polish. Deterministic, strongest, and the only one
+    /// that can aim to finish first.
     ExactBasis,
     /// Each bracket bets on a different championship winner (legacy)
     Champion,
@@ -76,10 +76,10 @@ enum PortfolioStrategy {
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
 enum ObjectiveArg {
-    /// Expected best-ball score — right when the payout is linear in points
-    BestBall,
     /// P(one of my entries finishes first) against the rest of the pool
     FirstPlace,
+    /// Expected best-ball score — right when the payout is linear in points
+    BestBall,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -164,24 +164,28 @@ struct Args {
     #[arg(long, value_enum, default_value = "exact-basis")]
     portfolio_strategy: PortfolioStrategy,
 
-    /// What the portfolio search maximizes (exact-basis strategy only)
-    #[arg(long, value_enum, default_value = "best-ball")]
-    objective: ObjectiveArg,
+    /// What the portfolio search maximizes. Defaults to first-place for the
+    /// exact-basis strategy; the others only do best-ball
+    #[arg(long, value_enum)]
+    objective: Option<ObjectiveArg>,
 
     /// Total entries in your pool, including yours. Sets how much competition
     /// `--objective first-place` optimizes against.
     #[arg(long, default_value = "100")]
     pool_entries: usize,
 
-    /// Independent draws of the opposing field to average over
-    #[arg(long, default_value = "8")]
+    /// Fields of opponents to play each simulated tournament against. New ones
+    /// are drawn throughout the simulation whatever this is
+    #[arg(long, default_value = "4")]
     field_replicates: usize,
 
     /// JSON file of public pick rates (see --fetch-picks)
     #[arg(long)]
     pick_popularity: Option<String>,
 
-    /// Fetch published pick rates from ESPN for this tournament year and cache them
+    /// Stop unless ESPN's published pick rates for this tournament year can be
+    /// had. They are fetched anyway when optimizing for first place, with
+    /// --chalk-tilt standing in if they are not available
     #[arg(long)]
     fetch_picks: Option<i32>,
 
@@ -223,7 +227,8 @@ struct Args {
     #[arg(long)]
     population_size: Option<usize>,
 
-    /// Simulation pool size for scoring (overrides config)
+    /// Simulated tournaments to score against (overrides config)
+    /// [default: 60000 for exact-basis, 10000 otherwise]
     #[arg(long)]
     pool_size: Option<usize>,
 
@@ -321,11 +326,12 @@ fn run() -> Result<(), String> {
         app_config.ga.population_size = pop_size;
     }
     if let Some(pool_size) = args.pool_size {
-        app_config.simulation.pool_size = pool_size;
+        app_config.simulation.pool_size = Some(pool_size);
     }
     app_config.ga.generations = args.generations as usize;
 
     let (season, year) = season_from_args(&args)?;
+    let objective = objective_from_args(&args)?;
     let scoring_config = scoring_from_args(&args, &app_config)?;
     print_scoring(&scoring_config);
 
@@ -355,7 +361,9 @@ fn run() -> Result<(), String> {
     if let Some(num_brackets) = args.portfolio {
         run_portfolio_mode(
             &tournamentinfo,
+            year,
             num_brackets,
+            objective,
             args.diversity_weight,
             &args.portfolio_strategy,
             &locks,
@@ -365,7 +373,7 @@ fn run() -> Result<(), String> {
             &app_config,
             &args,
             args.verbose,
-        );
+        )?;
     } else {
         match args.optimization_mode {
             OptimizationMode::Exact => {
@@ -867,6 +875,40 @@ fn season_from_args(args: &Args) -> Result<(String, i32), String> {
     Ok((season, year))
 }
 
+/// What to maximize. Most pools pay whoever finishes first, so that is the
+/// default wherever it can be had. Asking for it where it cannot is an error:
+/// ignoring the flag would hand back brackets built for something else.
+fn objective_from_args(args: &Args) -> Result<ObjectiveArg, String> {
+    let exact_basis = matches!(args.portfolio_strategy, PortfolioStrategy::ExactBasis);
+    let entries = match args.portfolio {
+        Some(0) => return Err("--portfolio needs at least one bracket.".to_string()),
+        Some(entries) => entries,
+        None if args.objective == Some(ObjectiveArg::FirstPlace) => {
+            return Err("--objective first-place needs --portfolio; with one entry in \
+                        your pool that is `--portfolio 1`."
+                .to_string());
+        }
+        None => return Ok(ObjectiveArg::BestBall),
+    };
+
+    if !exact_basis && args.objective == Some(ObjectiveArg::FirstPlace) {
+        return Err("only --portfolio-strategy exact-basis can optimize for first \
+                    place; the other strategies maximize best-ball score."
+            .to_string());
+    }
+
+    let default = if exact_basis { ObjectiveArg::FirstPlace } else { ObjectiveArg::BestBall };
+    let objective = args.objective.unwrap_or(default);
+    if objective == ObjectiveArg::FirstPlace && args.pool_entries <= entries {
+        return Err(format!(
+            "--pool-entries {} leaves nobody to beat: it counts everyone in the pool, \
+             including your own {}.",
+            args.pool_entries, entries
+        ));
+    }
+    Ok(objective)
+}
+
 /// Parse team lock constraints from CLI arguments.
 /// Format: "TeamName:Round".
 fn parse_lock_constraints(lock_args: &[String]) -> Result<Vec<BracketConstraint>, String> {
@@ -937,12 +979,12 @@ fn run_ga_optimization(
     println!("=== Genetic Algorithm Optimization ===");
     println!("Population size: {}", app_config.ga.population_size);
     println!("Generations: {}", app_config.ga.generations);
-    println!("Simulation pool size: {}", app_config.simulation.pool_size);
+    println!("Simulation pool size: {}", app_config.simulation.heuristic_pool_size());
     println!();
 
     let pool = MonteCarloScenarios::new(
         tournamentinfo,
-        app_config.simulation.pool_size,
+        app_config.simulation.heuristic_pool_size(),
         scoring_config,
     );
 
@@ -970,7 +1012,7 @@ fn run_hybrid_optimization(
     println!();
     println!("=== Hybrid SA+GA Optimization ===");
     println!("Generations: {}", app_config.ga.generations);
-    println!("Simulation pool size: {}", app_config.simulation.pool_size);
+    println!("Simulation pool size: {}", app_config.simulation.heuristic_pool_size());
     println!();
 
     let optimizer = HybridOptimizer::new(app_config.clone(), *scoring_config, locks.clone());
@@ -1083,36 +1125,48 @@ fn report_against_optimum(
     }
 }
 
-/// Resolve where the public's picks come from: an explicit file, a fetch from
-/// ESPN, a previously cached fetch, or — failing all of those — a chalk model
-/// standing in for data we do not have.
+/// Resolve where the public's picks come from: a file, or ESPN, or — failing
+/// both — a chalk model standing in for data we do not have.
+///
+/// Picks that were asked for by name are an error when they cannot be had.
+/// Otherwise a tournament ESPN has no picks for still gets an answer.
 fn load_pick_popularity(
     tournamentinfo: &ingest::TournamentInfo,
     args: &Args,
+    year: i32,
+    fetch: impl FnOnce(i32) -> Result<field::PickPopularityFile, String>,
 ) -> Result<PickPopularity, String> {
     if let Some(path) = &args.pick_popularity {
         return PickPopularity::load(path, tournamentinfo);
     }
 
-    if let Some(year) = args.fetch_picks {
-        let file = field::fetch_espn(year, &args.cache_dir)?;
-        return PickPopularity::from_file(&file, tournamentinfo);
-    }
+    // The picks have to be for the season being rated, sample bracket or not. A
+    // public that filled in 2024 brackets for reasons this season's ratings
+    // know nothing about is one the optimizer thinks it can beat 81% of the time.
+    let picks = fetch(year).and_then(|file| PickPopularity::from_file(&file, tournamentinfo));
 
-    eprintln!(
-        "No public pick data given (--pick-popularity or --fetch-picks); \n\
-         falling back to a chalk model with tilt {:.2}. How concentrated the \n\
-         public actually is on the favourite is the single biggest input to \n\
-         this objective, so the real numbers are worth fetching.",
-        args.chalk_tilt
-    );
-    Ok(PickPopularity::chalk(tournamentinfo, args.chalk_tilt))
+    match picks {
+        Err(e) if args.fetch_picks.is_none() => {
+            eprintln!(
+                "NOTE: no public pick data for {} ({}).\n\
+                 Guessing with a public that favours favourites (--chalk-tilt {:.2}). \
+                 How many people\nshare your champion is the biggest input to finishing \
+                 first, so run this again once\nESPN has the real numbers, or supply \
+                 your own with --pick-popularity.",
+                year, e, args.chalk_tilt
+            );
+            Ok(PickPopularity::chalk(tournamentinfo, args.chalk_tilt))
+        }
+        picks => picks,
+    }
 }
 
 /// Run portfolio mode - generate multiple diverse brackets
 fn run_portfolio_mode(
     tournamentinfo: &ingest::TournamentInfo,
+    year: i32,
     num_brackets: usize,
+    objective: ObjectiveArg,
     diversity_weight: f64,
     strategy: &PortfolioStrategy,
     locks: &LockSet,
@@ -1122,7 +1176,7 @@ fn run_portfolio_mode(
     app_config: &Config,
     args: &Args,
     verbose: bool,
-) {
+) -> Result<(), String> {
     println!();
     println!("=== Portfolio Mode ===");
     println!("Generating {} brackets...", num_brackets);
@@ -1133,9 +1187,10 @@ fn run_portfolio_mode(
         PortfolioStrategy::ExactBasis => {
             println!("Mode: exact conditional basis + coordinate ascent");
 
+            let pool_size = app_config.simulation.exact_basis_pool_size();
             let pool = score::ScenarioPool::new(
                 tournamentinfo,
-                app_config.simulation.pool_size,
+                pool_size,
                 scoring_config,
                 ga::DEFAULT_POOL_SEED,
             );
@@ -1144,48 +1199,40 @@ fn run_portfolio_mode(
             // field and reducing it to per-scenario order statistics is the
             // only up-front cost; after that an entry is evaluated at the same
             // price as under best-ball.
-            let competition = match args.objective {
+            let public = match objective {
                 ObjectiveArg::BestBall => None,
-                ObjectiveArg::FirstPlace => {
-                    let public = match load_pick_popularity(tournamentinfo, args) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            eprintln!("Error: {}", e);
-                            return;
-                        }
-                    };
-                    let (favourite, share) = public.favourite();
-                    println!("Public picks:  {}", public.source);
-                    if let Some(n) = public.sample_size {
-                        println!("Entries seen:  {}", n);
-                    }
-                    println!(
-                        "Most-picked champion: {} ({:.1}% of entries)",
-                        tournamentinfo.teams[favourite as usize].name,
-                        share * 100.0
-                    );
-
-                    let opponents = args.pool_entries.saturating_sub(num_brackets).max(1);
-                    println!(
-                        "Competition:   {} opposing entries, averaged over {} draws of the field",
-                        opponents, args.field_replicates
-                    );
-                    println!();
-
-                    Some(pool.competition(
-                        args.field_replicates.max(1),
-                        opponents,
-                        |replicate, i| {
-                            let mut rng = rand::rngs::SmallRng::seed_from_u64(
-                                ga::DEFAULT_POOL_SEED
-                                    ^ ((replicate as u64) << 40)
-                                    ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                            );
-                            public.sample_entry(tournamentinfo, &mut rng)
-                        },
-                    ))
-                }
+                ObjectiveArg::FirstPlace => Some(load_pick_popularity(
+                    tournamentinfo,
+                    args,
+                    year,
+                    |year| field::fetch_espn(year, &args.cache_dir),
+                )?),
             };
+            let opponents = args.pool_entries.saturating_sub(num_brackets);
+            let competition = public.as_ref().map(|public| {
+                let (favourite, share) = public.favourite();
+                println!("Public picks:  {}", public.source);
+                if let Some(n) = public.sample_size {
+                    println!("Entries seen:  {}", n);
+                }
+                println!(
+                    "Most-picked champion: {} ({:.1}% of entries)",
+                    tournamentinfo.teams[favourite as usize].name,
+                    share * 100.0
+                );
+                println!(
+                    "Competition:   {} other entries, for a pool of {} (set yours with --pool-entries)",
+                    opponents, args.pool_entries
+                );
+                println!();
+                public.competition(
+                    tournamentinfo,
+                    &pool,
+                    args.field_replicates.max(1),
+                    opponents,
+                    ga::DEFAULT_POOL_SEED,
+                )
+            });
 
             let objective = match &competition {
                 Some(c) => optimize::Objective::FirstPlace(c),
@@ -1194,7 +1241,7 @@ fn run_portfolio_mode(
             println!("Maximizing:    {}", objective.name());
             println!(
                 "Estimated against {} sampled tournaments",
-                app_config.simulation.pool_size
+                pool_size
             );
             println!();
 
@@ -1212,40 +1259,51 @@ fn run_portfolio_mode(
             println!("Conditionally optimal brackets considered: {}", plan.basis_size);
             println!("Coordinate-ascent sweeps to convergence:   {}", plan.sweeps);
 
-            match &competition {
+            // Optimizing against a finite sample always flatters itself; a
+            // second, independently drawn pool says how much of the gain
+            // survives outside the sample it was fitted to. The opponents have
+            // to be new ones too.
+            let holdout_seed = ga::DEFAULT_POOL_SEED ^ 0xFFFF_FFFF;
+            match &public {
                 None => {
-                    // Optimizing against a finite sample always flatters
-                    // itself; a second, independently drawn pool says how much
-                    // of the gain survives outside the sample it was fitted to.
                     let holdout = optimize::holdout_score(
                         tournamentinfo,
                         scoring_config,
                         &plan.entries,
-                        app_config.simulation.pool_size.max(50_000),
-                        ga::DEFAULT_POOL_SEED ^ 0xFFFF_FFFF,
+                        pool_size.max(50_000),
+                        holdout_seed,
                     );
                     println!("Best single entry:        {:.2}", plan.single_entry);
                     println!("Best-ball, in-sample:     {:.2}", plan.best_ball);
                     println!("Best-ball, held out:      {:.2}", holdout);
                     println!("Added by the local search: {:+.2}", plan.polish_gain);
                 }
-                Some(c) => {
-                    println!("Top opposing score, average: {:.1}", c.mean_top_score());
-                    println!(
-                        "P(finish first) with 1 entry:  {:.3}%",
-                        plan.single_entry * 100.0
+                Some(public) => {
+                    let unseen = score::ScenarioPool::new(
+                        tournamentinfo,
+                        pool_size.max(200_000),
+                        scoring_config,
+                        holdout_seed,
                     );
+                    let strangers =
+                        public.competition(tournamentinfo, &unseen, 1, opponents, holdout_seed);
+                    let holdout = optimize::evaluate(
+                        &unseen,
+                        &plan.entries,
+                        optimize::Objective::FirstPlace(&strangers),
+                    );
+                    let fair = num_brackets as f64 / args.pool_entries as f64;
+                    println!("Winning score, average:       {:.1}", strangers.mean_top_score());
                     println!(
-                        "P(finish first) with {} entries: {:.3}%  ({:+.3}% from the local search)",
-                        num_brackets,
+                        "P(finish first), in-sample:   {:.2}%  ({:+.2}% from the local search)",
                         plan.best_ball * 100.0,
                         plan.polish_gain * 100.0
                     );
-                    let fair = num_brackets as f64 / args.pool_entries.max(1) as f64;
                     println!(
-                        "A random entrant's share would be {:.3}%, so this is {:.2}x fair",
-                        fair * 100.0,
-                        plan.best_ball / fair
+                        "P(finish first), held out:    {:.2}%  ({:.2}x a random entrant's {:.2}%)",
+                        holdout * 100.0,
+                        holdout / fair,
+                        fair * 100.0
                     );
                 }
             }
@@ -1283,14 +1341,14 @@ fn run_portfolio_mode(
             println!("Mode: Simulated Annealing (whole portfolio)");
             println!(
                 "Fitness: Best-ball score against {} simulations",
-                app_config.simulation.pool_size
+                app_config.simulation.heuristic_pool_size()
             );
             println!("Annealing steps: {}", anneal_steps);
             println!();
             let portfolio = BracketPortfolio::generate_annealing_diverse(
                 tournamentinfo,
                 num_brackets,
-                app_config.simulation.pool_size,
+                app_config.simulation.heuristic_pool_size(),
                 anneal_steps,
                 scoring_config,
                 locks,
@@ -1304,13 +1362,13 @@ fn run_portfolio_mode(
             println!("Generations: {}", app_config.ga.generations);
             println!(
                 "Fitness: Best-ball score against {} simulations",
-                app_config.simulation.pool_size
+                app_config.simulation.heuristic_pool_size()
             );
             println!();
 
             let pool = MonteCarloScenarios::new(
                 tournamentinfo,
-                app_config.simulation.pool_size,
+                app_config.simulation.heuristic_pool_size(),
                 scoring_config,
             );
 
@@ -1335,7 +1393,7 @@ fn run_portfolio_mode(
             println!("Mode: Sequential GA (freeze-and-optimize)");
             println!("Population size: {}", app_config.ga.population_size);
             println!("Generations per bracket: {}", app_config.ga.generations);
-            println!("Simulation pool size: {}", app_config.simulation.pool_size);
+            println!("Simulation pool size: {}", app_config.simulation.heuristic_pool_size());
             println!();
 
             let optimizer =
@@ -1359,6 +1417,7 @@ fn run_portfolio_mode(
         println!("\n=== Bracket {} ===", i + 1);
         b.pretty_print();
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1414,5 +1473,63 @@ mod tests {
         for team in &sample.teams {
             assert!(team_ids::from_name(&team.team_name).is_some(), "{}", team.team_name);
         }
+    }
+
+    #[test]
+    fn portfolios_aim_to_finish_first_wherever_that_is_possible() {
+        let objective = |line: &str| objective_from_args(&args(line));
+        use ObjectiveArg::{BestBall, FirstPlace};
+        assert_eq!(objective("--portfolio 3").unwrap(), FirstPlace);
+        assert_eq!(objective("--portfolio 3 --objective best-ball").unwrap(), BestBall);
+        assert_eq!(objective("--portfolio 3 --portfolio-strategy ga-whole").unwrap(), BestBall);
+        assert_eq!(objective("").unwrap(), BestBall);
+
+        // Asked for where it cannot be had, it is an error and not best-ball.
+        for line in [
+            "--objective first-place",
+            "--portfolio 3 --portfolio-strategy annealing --objective first-place",
+            "--portfolio 0",
+        ] {
+            assert!(objective(line).is_err(), "{}", line);
+        }
+    }
+
+    #[test]
+    fn a_pool_has_to_have_somebody_else_in_it() {
+        let err = objective_from_args(&args("--portfolio 5 --pool-entries 5")).unwrap_err();
+        assert!(err.contains("--pool-entries"), "{}", err);
+        assert!(objective_from_args(&args("--portfolio 5 --pool-entries 6")).is_ok());
+        // Best-ball never looks at the opponents.
+        assert!(objective_from_args(&args("--portfolio 200 --objective best-ball")).is_ok());
+    }
+
+    #[test]
+    fn missing_public_picks_are_guessed_unless_they_were_asked_for() {
+        let t = ingest::tests::tournament();
+        let unpublished = |_| Err("404 Not Found".to_string());
+
+        let guess = load_pick_popularity(&t, &args("--portfolio 3"), 2027, unpublished).unwrap();
+        assert!(guess.source.contains("chalk"), "{}", guess.source);
+
+        let asked = args("--portfolio 3 --fetch-picks 2027");
+        assert!(load_pick_popularity(&t, &asked, 2027, unpublished).is_err());
+        let file = args("--portfolio 3 --pick-popularity /no/such/file.json");
+        assert!(load_pick_popularity(&t, &file, 2027, unpublished).is_err());
+    }
+
+    #[test]
+    fn picks_come_from_the_season_being_rated() {
+        let t = ingest::tests::tournament();
+        let year_fetched = |line: &str| {
+            let mut year = None;
+            let fetch = |y| {
+                year = Some(y);
+                Err(String::new())
+            };
+            load_pick_popularity(&t, &args(line), 2027, fetch).unwrap();
+            year
+        };
+        assert_eq!(year_fetched("--portfolio 3"), Some(2027));
+        assert_eq!(year_fetched("--portfolio 3 --sample-bracket"), Some(2027));
     }
 }
