@@ -3,6 +3,7 @@
 
 use crate::game_result::{BracketTeam, GameCache, GameResult, TeamInfo};
 use crate::ncaa_bracket::{self, BracketField};
+use crate::team_ids;
 use crate::torvik;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,26 @@ pub enum DataSource {
     /// BartTorvik's season game log — one request for the whole season.
     Torvik,
 }
+
+impl DataSource {
+    /// Names this source's cache file.
+    fn key(self) -> &'static str {
+        match self {
+            DataSource::ESPN => "espn",
+            DataSource::NCAA => "ncaa",
+            DataSource::Torvik => "torvik",
+        }
+    }
+}
+
+/// How long a cached season is used without asking for a newer one.
+const REFRESH_AFTER_HOURS: i64 = 6;
+
+/// How old a cached season may be and still be used when it cannot be
+/// refreshed. Losing a week of games moved the 2026 field's ratings by half a
+/// point to a point on average; seeds alone, the only other thing to fall back
+/// on, know nothing about the season.
+const USABLE_FOR_DAYS: i64 = 7;
 
 /// ESPN API base URL
 const ESPN_BASE_URL: &str = "http://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball";
@@ -324,7 +345,9 @@ impl ApiClient {
 
         for competitor in competitors {
             let team = competitor.get("team")?;
-            let team_id = team.get("id")?.as_str()?.to_string();
+            let espn_id = team.get("id")?.as_str()?;
+            let team_id = team_ids::from_espn_id(espn_id)
+                .unwrap_or_else(|| format!("espn:{}", espn_id));
             let team_name = team.get("displayName").or(team.get("name"))?.as_str()?.to_string();
             let score: u32 = competitor.get("score")?.as_str()?.parse().ok()?;
             let home_away = competitor.get("homeAway")?.as_str()?;
@@ -469,25 +492,92 @@ impl ApiClient {
         let start_year: i32 = parts[0].parse().map_err(|_| "Invalid start year")?;
         let end_year: i32 = parts[1].parse().map_err(|_| "Invalid end year")?;
 
-        if self.source == DataSource::Torvik {
-            return self.fetch_season_torvik(season, end_year);
-        }
+        self.season_games(season, end_year, || match self.source {
+            DataSource::Torvik => self.fetch_season_torvik(season, end_year).map(|g| (g, true)),
+            _ => self.fetch_season_by_day(season, start_year, end_year),
+        })
+    }
 
-        // College basketball season runs from early November to early April
-        let start_date = NaiveDate::from_ymd_opt(start_year, 11, 4).unwrap();
-        let end_date = NaiveDate::from_ymd_opt(end_year, 4, 10).unwrap();
+    /// A season's games: from the cache while it is fresh, from `fetch` when it
+    /// is not, and from the cache again if `fetch` fails.
+    ///
+    /// The last step used to be missing. A game log a few hours past its refresh
+    /// time was discarded because the feed was down, and the field was rated on
+    /// seed numbers with the real season sitting on disk.
+    ///
+    /// Each source has a file of its own. They shared one, so `--source ncaa`
+    /// after a Torvik run printed "Source: NCAA" over Torvik's games.
+    ///
+    /// `fetch` also says whether what it returns is complete; only a complete
+    /// season is written to the cache, since a partial one would be served back
+    /// as authoritative until the next refresh.
+    fn season_games(
+        &self,
+        season: &str,
+        end_year: i32,
+        fetch: impl FnOnce() -> Result<(Vec<GameResult>, bool), String>,
+    ) -> Result<Vec<GameResult>, String> {
+        let path = format!("{}/games_{}_{}.json", self.cache_dir, self.source.key(), season);
+        let cached = self.load_cache(&path);
 
-        // Check cache first
-        let cache_path = format!("{}/games_{}.json", self.cache_dir, season);
-        if let Some(cache) = self.load_cache(&cache_path) {
-            if !cache.is_stale(6) {
-                println!("Using cached data from {} ({} games)", cache.last_updated, cache.games.len());
-                return Ok(cache.games);
+        if let Some(cache) = &cached {
+            // Nothing is added to a season after it ends in early April.
+            let season_over = NaiveDate::from_ymd_opt(end_year, 4, 15)
+                .is_some_and(|end| cache.last_updated.date_naive() > end);
+            if season_over || !cache.is_stale(REFRESH_AFTER_HOURS) {
+                println!(
+                    "Using cached data from {} ({} games)",
+                    cache.last_updated,
+                    cache.games.len()
+                );
+                return Ok(cache.games.clone());
             }
             println!("Cache is stale, refreshing...");
         }
 
-        // Fetch fresh data
+        let error = match fetch() {
+            Ok((games, complete)) => {
+                if complete {
+                    self.save_cache(&path, season, &games)?;
+                }
+                return Ok(games);
+            }
+            Err(error) => error,
+        };
+
+        match cached {
+            Some(cache) if !cache.is_stale(USABLE_FOR_DAYS * 24) => {
+                println!();
+                println!("WARNING: could not refresh the game log: {}", error);
+                println!(
+                    "  Using the copy from {} instead ({} games). Games since then are missing.",
+                    cache.last_updated.format("%Y-%m-%d %H:%M UTC"),
+                    cache.games.len()
+                );
+                Ok(cache.games)
+            }
+            Some(cache) => Err(format!(
+                "{}\n  The last copy on disk is from {}, more than {} days old, so it was not used.",
+                error,
+                cache.last_updated.format("%Y-%m-%d"),
+                USABLE_FOR_DAYS
+            )),
+            None => Err(error),
+        }
+    }
+
+    /// Fetch a season one day at a time. The flag is false when days are
+    /// missing and `--allow-partial-data` accepted that.
+    fn fetch_season_by_day(
+        &self,
+        season: &str,
+        start_year: i32,
+        end_year: i32,
+    ) -> Result<(Vec<GameResult>, bool), String> {
+        // College basketball season runs from early November to early April
+        let start_date = NaiveDate::from_ymd_opt(start_year, 11, 4).unwrap();
+        let end_date = NaiveDate::from_ymd_opt(end_year, 4, 10).unwrap();
+
         let (games, failures) = self.fetch_games_for_range(start_date, end_date);
 
         if !failures.is_empty() {
@@ -517,7 +607,7 @@ impl ApiClient {
             }
             eprintln!("Warning: {}", message);
             eprintln!("Proceeding with incomplete data (--allow-partial-data). Not caching.");
-            return Ok(games);
+            return Ok((games, false));
         }
 
         if games.is_empty() {
@@ -527,11 +617,7 @@ impl ApiClient {
             ));
         }
 
-        // Only a complete fetch is worth caching; a partial one would be served
-        // back as authoritative for the rest of the staleness window.
-        self.save_cache(&cache_path, season, &games)?;
-
-        Ok(games)
+        Ok((games, true))
     }
 
     /// Fetch a whole season from BartTorvik in one request.
@@ -539,19 +625,6 @@ impl ApiClient {
     /// `end_year` is the season's ending calendar year — 2027 for 2026-27,
     /// which is how Torvik labels a season.
     fn fetch_season_torvik(&self, season: &str, end_year: i32) -> Result<Vec<GameResult>, String> {
-        let cache_path = format!("{}/games_{}.json", self.cache_dir, season);
-        if let Some(cache) = self.load_cache(&cache_path) {
-            if !cache.is_stale(6) {
-                println!(
-                    "Using cached data from {} ({} games)",
-                    cache.last_updated,
-                    cache.games.len()
-                );
-                return Ok(cache.games);
-            }
-            println!("Cache is stale, refreshing...");
-        }
-
         let url = torvik::season_url(end_year);
         println!("Fetching the {} season game log from barttorvik.com...", season);
         let csv_text = self
@@ -572,7 +645,6 @@ impl ApiClient {
 
         // An in-progress season is complete by definition — there is no set of
         // days that failed, only games that have not been played yet.
-        self.save_cache(&cache_path, season, &games)?;
         Ok(games)
     }
 
@@ -630,42 +702,64 @@ impl ApiClient {
     /// Madness 2027. Independent of `--source`, which only decides where the
     /// ratings come from.
     pub fn fetch_tournament_bracket(&self, tournament_year: i32) -> Result<BracketField, String> {
-        let cache_path = format!("{}/bracket_{}.json", self.cache_dir, tournament_year);
-        if let Some(cache) = self.load_bracket_cache(&cache_path) {
-            if cache.teams.len() == 64 && cache.region_layout.is_some() {
-                println!(
-                    "Using cached bracket from {} ({} teams)",
-                    cache.last_updated,
-                    cache.teams.len()
-                );
-                return Ok(BracketField {
-                    teams: cache.teams,
-                    region_layout: cache.region_layout.expect("checked above"),
-                });
+        self.bracket(tournament_year, || {
+            println!("Fetching the {} bracket from the NCAA...", tournament_year);
+            let json = self.get_json(&ncaa_bracket::bracket_url(tournament_year))?;
+            let field = ncaa_bracket::parse_bracket(&json, tournament_year)?;
+            println!(
+                "Found all 64 slots; {} plays {} and {} plays {} in the Final Four",
+                field.region_layout[0],
+                field.region_layout[1],
+                field.region_layout[2],
+                field.region_layout[3],
+            );
+            Ok(field)
+        })
+    }
+
+    /// The field, from the cache only once it can no longer change.
+    ///
+    /// A settled bracket is good forever. One with opening-round games still to
+    /// play is out of date within days, and one from before teams carried ids
+    /// can only be matched to ratings by name — so both are fetched again, and
+    /// kept only in case that fails.
+    fn bracket(
+        &self,
+        year: i32,
+        fetch: impl FnOnce() -> Result<BracketField, String>,
+    ) -> Result<BracketField, String> {
+        let path = format!("{}/bracket_{}.json", self.cache_dir, year);
+        let cached = self.load_bracket_cache(&path).and_then(|cache| {
+            let field = BracketField {
+                teams: cache.teams,
+                region_layout: cache.region_layout?,
+            };
+            (field.teams.len() == 64).then_some((cache.last_updated, field))
+        });
+
+        if let Some((updated, field)) = &cached {
+            if field.teams.iter().all(|t| team_ids::is_canonical(&t.team_id) && !t.is_undecided()) {
+                println!("Using cached bracket from {}", updated);
+                return Ok(field.clone());
             }
-            // A cache from before the bracket was complete, or from the old
-            // scoreboard-scraping path, which had no region layout in it.
-            println!("Cached bracket is incomplete, refetching...");
         }
 
-        println!(
-            "Fetching the {} bracket from the NCAA...",
-            tournament_year
-        );
-        let json = self.get_json(&ncaa_bracket::bracket_url(tournament_year))?;
-        let field = ncaa_bracket::parse_bracket(&json, tournament_year)?;
-
-        println!(
-            "Found {} tournament teams; {} plays {} and {} plays {} in the Final Four",
-            field.teams.len(),
-            field.region_layout[0],
-            field.region_layout[1],
-            field.region_layout[2],
-            field.region_layout[3],
-        );
-
-        self.save_bracket_cache(&cache_path, tournament_year, &field)?;
-        Ok(field)
+        match (fetch(), cached) {
+            (Ok(field), _) => {
+                self.save_bracket_cache(&path, year, &field)?;
+                Ok(field)
+            }
+            (Err(error), Some((updated, field))) => {
+                println!();
+                println!("WARNING: could not refresh the {} bracket: {}", year, error);
+                println!(
+                    "  Using the copy from {} instead.",
+                    updated.format("%Y-%m-%d %H:%M UTC")
+                );
+                Ok(field)
+            }
+            (Err(error), None) => Err(error),
+        }
     }
 
     /// Load cached bracket from file
@@ -687,9 +781,21 @@ impl ApiClient {
     }
 }
 
-/// Load bracket teams from a local JSON file
-/// File format: array of objects with team_id, team_name, seed, region
-pub fn load_bracket_from_file(path: &str) -> Result<Vec<BracketTeam>, String> {
+/// A bracket read from a local file. Only one this program cached says which
+/// regions meet in the Final Four, and which year it is for.
+#[derive(Debug, Clone)]
+pub struct BracketFile {
+    pub teams: Vec<BracketTeam>,
+    pub region_layout: Option<[String; 4]>,
+    pub tournament_year: Option<i32>,
+}
+
+/// Load the bracket from a local JSON file: either an array of objects with
+/// team_id, team_name, seed, region, or a bracket this program cached.
+///
+/// The Final Four pairing used to be dropped here, so running from a cached
+/// bracket quietly paired the regions differently from the run that cached it.
+pub fn load_bracket_from_file(path: &str) -> Result<BracketFile, String> {
     if !Path::new(path).exists() {
         return Err(format!("Bracket file not found: {}", path));
     }
@@ -698,12 +804,20 @@ pub fn load_bracket_from_file(path: &str) -> Result<Vec<BracketTeam>, String> {
 
     // Try to parse as BracketCache first (our cached format)
     if let Ok(cache) = serde_json::from_str::<BracketCache>(&content) {
-        return Ok(cache.teams);
+        return Ok(BracketFile {
+            teams: cache.teams,
+            region_layout: cache.region_layout,
+            tournament_year: Some(cache.tournament_year),
+        });
     }
 
     // Try to parse as raw array of BracketTeam
     if let Ok(teams) = serde_json::from_str::<Vec<BracketTeam>>(&content) {
-        return Ok(teams);
+        return Ok(BracketFile {
+            teams,
+            region_layout: None,
+            tournament_year: None,
+        });
     }
 
     Err("Could not parse bracket file. Expected JSON array of teams with team_id, team_name, seed, region".to_string())
@@ -756,14 +870,21 @@ fn parse_ncaa_game(game: &Value, date: NaiveDate) -> Option<GameResult> {
         _ => false,
     };
 
+    // The slug is the one thing this feed and the bracket feed spell alike:
+    // "South Fla." here is "South Florida" there, and `south-fla` in both.
+    let id_of = |side: &Value, name: &str| {
+        side.get("names")
+            .and_then(|names| names.get("seo")?.as_str())
+            .and_then(team_ids::from_slug)
+            .unwrap_or_else(|| team_ids::from_name_or_normalized(name))
+    };
+
     Some(GameResult {
         game_id,
         date,
-        // Normalized names as ids: the feed has no stable numeric team id, and
-        // `seo` disagrees with itself across seasons.
-        home_team_id: crate::names::normalize(&home_team_name),
+        home_team_id: id_of(home, &home_team_name),
         home_team_name,
-        away_team_id: crate::names::normalize(&away_team_name),
+        away_team_id: id_of(away, &away_team_name),
         away_team_name,
         home_score,
         away_score,
@@ -849,6 +970,144 @@ mod tests {
     fn ncaa_scoreboard_dates_are_zero_padded() {
         let date = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
         assert_eq!(date.format("%Y/%m/%d").to_string(), "2026/03/01");
+    }
+
+    /// A client over an empty cache directory of its own.
+    fn client(source: DataSource, test: &str) -> ApiClient {
+        let dir = std::env::temp_dir().join(format!("ncaa-{}-{}", test, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ApiClient::new(source, dir.to_str().unwrap(), false)
+    }
+
+    fn games(home_score: u32) -> Vec<GameResult> {
+        vec![GameResult::new(
+            "g".into(),
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            "ncaa:duke".into(),
+            "Duke".into(),
+            "ncaa:iowa".into(),
+            "Iowa".into(),
+            home_score,
+            60,
+        )]
+    }
+
+    /// Write a cache for a season ending in `end_year`, `hours` old.
+    fn cache_season(client: &ApiClient, season: &str, hours: i64) {
+        let mut cache = GameCache::new(season.into(), games(70));
+        cache.last_updated = chrono::Utc::now() - chrono::Duration::hours(hours);
+        let path = format!("{}/games_{}_{}.json", client.cache_dir, client.source.key(), season);
+        fs::write(path, serde_json::to_string(&cache).unwrap()).unwrap();
+    }
+
+    fn feed_is_down() -> Result<(Vec<GameResult>, bool), String> {
+        Err("HTTP 405".into())
+    }
+
+    // Seasons far enough ahead that no cache written today counts as final.
+    const SEASON: &str = "2098-2099";
+
+    #[test]
+    fn a_failed_refresh_keeps_the_games_already_on_disk() {
+        let client = client(DataSource::Torvik, "failed-refresh");
+        cache_season(&client, SEASON, 7);
+        let kept = client.season_games(SEASON, 2099, feed_is_down).expect("the cache stands in");
+        assert_eq!(kept.len(), 1);
+
+        // A refresh that works still wins.
+        let fresh = client.season_games(SEASON, 2099, || Ok((games(99), true))).unwrap();
+        assert_eq!(fresh[0].home_score, 99);
+    }
+
+    #[test]
+    fn a_long_dead_cache_does_not_stand_in_for_a_season() {
+        let client = client(DataSource::Torvik, "dead-cache");
+        cache_season(&client, SEASON, 24 * 30);
+        let err = client.season_games(SEASON, 2099, feed_is_down).unwrap_err();
+        assert!(err.contains("HTTP 405") && err.contains("more than 7 days old"), "{}", err);
+    }
+
+    #[test]
+    fn a_finished_season_is_never_refetched() {
+        let client = client(DataSource::Torvik, "finished-season");
+        cache_season(&client, "2019-2020", 24 * 90);
+        let kept = client.season_games("2019-2020", 2020, || panic!("no need to ask")).unwrap();
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_partial_season_is_returned_but_not_cached() {
+        let client = client(DataSource::NCAA, "partial");
+        assert!(client.season_games(SEASON, 2099, || Ok((games(70), false))).is_ok());
+        assert!(client.season_games(SEASON, 2099, feed_is_down).is_err());
+    }
+
+    #[test]
+    fn one_source_never_reads_another_sources_games() {
+        let torvik = client(DataSource::Torvik, "per-source");
+        cache_season(&torvik, SEASON, 0);
+        let ncaa = ApiClient::new(DataSource::NCAA, &torvik.cache_dir, false);
+        let fetched = ncaa.season_games(SEASON, 2099, || Ok((games(99), true))).unwrap();
+        assert_eq!(fetched[0].home_score, 99, "that was Torvik's cache");
+        let cached = torvik.season_games(SEASON, 2099, feed_is_down).unwrap();
+        assert_eq!(cached[0].home_score, 70, "and it is still Torvik's");
+    }
+
+    fn field(undecided: bool) -> BracketField {
+        let mut teams: Vec<BracketTeam> = (0..64)
+            .map(|i| BracketTeam::new(format!("ncaa:{}", i), format!("Team {}", i), 1, "East".into()))
+            .collect();
+        if undecided {
+            let contender = |name: &str| crate::game_result::Contender {
+                team_id: format!("ncaa:{}", name),
+                team_name: name.into(),
+            };
+            teams[0] = BracketTeam::undecided(contender("a"), contender("b"), 16, "East".into());
+        }
+        BracketField {
+            teams,
+            region_layout: ["East", "South", "West", "Midwest"].map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_bracket_is_only_served_from_cache_once_it_is_settled() {
+        let client = client(DataSource::Torvik, "bracket");
+        client.bracket(2099, || Ok(field(true))).unwrap();
+
+        // Undecided slots: ask again, but keep what we have if that fails.
+        let kept = client.bracket(2099, || Err("down".into())).expect("the cache stands in");
+        assert_eq!(kept.undecided().count(), 1);
+        assert_eq!(kept.teams[0].contenders[1].team_name, "b", "contenders survive the cache");
+        let settled = client.bracket(2099, || Ok(field(false))).unwrap();
+        assert_eq!(settled.undecided().count(), 0);
+
+        client.bracket(2099, || panic!("a settled bracket cannot change")).unwrap();
+    }
+
+    #[test]
+    fn a_cached_bracket_used_as_a_file_keeps_its_final_four_pairing() {
+        let client = client(DataSource::Torvik, "bracket-file");
+        client.bracket(2099, || Ok(field(false))).unwrap();
+        let path = format!("{}/bracket_2099.json", client.cache_dir);
+        let file = load_bracket_from_file(&path).unwrap();
+        assert_eq!(file.teams.len(), 64);
+        assert_eq!(file.region_layout.unwrap()[1], "South");
+        assert_eq!(file.tournament_year, Some(2099));
+    }
+
+    #[test]
+    fn scoreboard_games_carry_the_id_the_bracket_uses() {
+        let side = |short: &str, seo: &str| {
+            serde_json::json!({"score": "70", "names": {"short": short, "seo": seo}})
+        };
+        let mut game = serde_json::json!({"gameID": "1", "gameState": "final"});
+        game["home"] = side("South Fla.", "south-fla");
+        game["away"] = side("Florida", "");
+        let date = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let parsed = parse_ncaa_game(&game, date).unwrap();
+        assert_eq!(parsed.home_team_id, "ncaa:south-fla");
+        assert_eq!(parsed.away_team_id, "ncaa:florida", "no slug, so by exact name");
     }
 
     #[test]

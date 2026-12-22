@@ -9,6 +9,7 @@ use crate::advancement::AdvancementModel;
 use crate::elo::EloSystem;
 use crate::game_result::BracketTeam;
 use crate::names;
+use crate::team_ids;
 use crate::tree::{CHILDREN, NUM_GAMES, NUM_TEAMS, R1_MATCHUPS, REGION_ORDER};
 use csv;
 use csv::StringRecord;
@@ -29,6 +30,13 @@ pub struct Team {
     /// Index into tournament.teams array (0-63) for fast lookup
     #[serde(default)]
     pub team_index: u8,
+    /// For a slot whose opening-round game is still to be played, the two
+    /// schools playing for it and their ratings. Empty for a settled slot.
+    ///
+    /// `rating` is then only their weighted average, for display and ranking;
+    /// `ProbabilityCache` works from the two ratings themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contenders: Vec<(String, f32)>,
 }
 
 impl Team {
@@ -39,6 +47,7 @@ impl Team {
             region,
             rating,
             team_index: 0, // Will be set when added to tournament
+            contenders: Vec::new(),
         }
     }
 
@@ -49,8 +58,46 @@ impl Team {
             region,
             rating,
             team_index,
+            contenders: Vec::new(),
         }
     }
+
+    /// A slot two schools are still playing for. See `BracketTeam::undecided`.
+    pub fn undecided(
+        name: String,
+        seed: i32,
+        region: String,
+        contenders: [(String, f32); 2],
+        team_index: u8,
+    ) -> Team {
+        let mut team = Team::with_index(name, seed, region, 0.0, team_index);
+        team.contenders = contenders.to_vec();
+        team.rating = team.outcomes().map(|(p, rating)| p as f32 * rating).sum();
+        team
+    }
+
+    /// Who might fill this slot: (probability, rating) of each possibility.
+    ///
+    /// One certainty for a settled slot; for an undecided one, the two
+    /// contenders weighted by who the ratings think wins their neutral-site
+    /// opening-round game.
+    fn outcomes(&self) -> impl Iterator<Item = (f64, f32)> {
+        let settled = [(1.0, self.rating), (0.0, 0.0)];
+        let (outcomes, count) = match self.contenders.as_slice() {
+            [(_, a), (_, b)] => {
+                let p = win_probability(*a, *b);
+                ([(p, *a), (1.0 - p, *b)], 2)
+            }
+            _ => (settled, 1),
+        };
+        outcomes.into_iter().take(count)
+    }
+}
+
+/// P(a beats b) on a neutral floor, from ratings on the 538 scale.
+fn win_probability(a: f32, b: f32) -> f64 {
+    let rating_diff = a as f64 - b as f64;
+    1.0 / (1.0 + 10.0f64.powf(-rating_diff * 30.464 / 400.0))
 }
 
 impl PartialEq for Team {
@@ -68,15 +115,32 @@ pub struct ProbabilityCache {
 }
 
 impl ProbabilityCache {
-    /// Create cache from team ratings
+    /// Create cache from team ratings.
+    ///
+    /// A slot two schools are still playing for is rated as the mixture it is:
+    /// each matchup is the average over who turns out to be in it. That is where
+    /// the uncertainty enters and the only place it has to — the exact solver,
+    /// the sampler and the opponent field all read this table.
+    ///
+    /// Averaging per game treats a slot's games as independent, when winning one
+    /// is really evidence that the better school got through. The two are close
+    /// enough that the difference is small (0.5 to 5.2 points apart in 2026); a
+    /// test bounds it.
     pub fn new(teams: &[RcTeam]) -> Self {
         let mut probs = [[0.5f64; NUM_TEAMS]; NUM_TEAMS];
 
         for (i, team_a) in teams.iter().enumerate() {
             for (j, team_b) in teams.iter().enumerate() {
                 if i != j {
-                    let rating_diff = team_a.rating as f64 - team_b.rating as f64;
-                    probs[i][j] = 1.0 / (1.0 + 10.0f64.powf(-rating_diff * 30.464 / 400.0));
+                    probs[i][j] = team_a
+                        .outcomes()
+                        .map(|(pa, a)| {
+                            team_b
+                                .outcomes()
+                                .map(|(pb, b)| pa * pb * win_probability(a, b))
+                                .sum::<f64>()
+                        })
+                        .sum();
                 }
             }
         }
@@ -129,17 +193,17 @@ pub enum RatingSource<'a> {
 }
 
 impl RatingSource<'_> {
-    /// The team's rating on the 538 scale, or why it could not be found.
-    fn rating_for(&self, team: &BracketTeam) -> Result<f32, String> {
+    /// A school's rating on the 538 scale, or why it could not be found.
+    fn rating_for(&self, id: &str, name: &str, seed: i32) -> Result<f32, String> {
         match self {
-            RatingSource::Adjusted(r) => r
-                .rating_538_for_name(&team.team_name)
-                .map_err(|e| e.to_string()),
+            RatingSource::Adjusted(r) => {
+                r.rating_538_for_team(id, name).map_err(|e| e.to_string())
+            }
             RatingSource::Elo(elo) => elo
-                .find_team_by_name(&team.team_name)
+                .find_team(id, name)
                 .map(|rated| elo.to_538_scale(&rated.team_id))
                 .map_err(|e| e.to_string()),
-            RatingSource::Seed => crate::ratings::seed_rating_538(team.seed),
+            RatingSource::Seed => crate::ratings::seed_rating_538(seed),
         }
     }
 
@@ -329,10 +393,32 @@ impl TournamentInfo {
         )
     }
 
-    /// Resolve a team name to its index, refusing to guess between candidates.
+    /// Find a team by name, refusing to guess.
+    ///
+    /// The name has to be the team's own, in any spelling the id table knows. A
+    /// near miss is an error with suggestions: with South Florida in the field
+    /// and Florida not, "Florida" must not quietly mean South Florida. Either
+    /// school in an undecided slot finds the slot.
     pub fn find_team(&self, name: &str) -> Result<RcTeam, names::NameError> {
-        let candidates: Vec<String> = self.teams.iter().map(|t| t.name.clone()).collect();
-        names::resolve(name, &candidates).map(|i| Arc::clone(&self.teams[i]))
+        let mut candidates: Vec<String> = Vec::new();
+        let mut owner: Vec<usize> = Vec::new();
+        for (i, team) in self.teams.iter().enumerate() {
+            candidates.push(team.name.clone());
+            owner.push(i);
+            for (contender, _) in &team.contenders {
+                candidates.push(contender.clone());
+                owner.push(i);
+            }
+        }
+
+        let found = names::resolve_exact(name, &candidates).or_else(|error| {
+            let id = team_ids::from_name(name).ok_or(error.clone())?;
+            candidates
+                .iter()
+                .position(|c| team_ids::from_name(c).as_ref() == Some(&id))
+                .ok_or(error)
+        })?;
+        Ok(Arc::clone(&self.teams[owner[found]]))
     }
 
     /// Which of two teams advances when a game's bit is `true`.
@@ -495,36 +581,46 @@ impl TournamentInfo {
         let mut unresolved: Vec<String> = Vec::new();
         let mut fell_back: Vec<String> = Vec::new();
 
-        for (idx, bracket_team) in bracket_teams.iter().enumerate() {
-            let rating = match source.rating_for(bracket_team) {
-                Ok(rating) => rating,
-                Err(why) => {
-                    // Seeds are always available — they come from the same
-                    // bracket listing as the name — so the per-team fallback
-                    // never fails for a reason the field itself can fix.
-                    match crate::ratings::seed_rating_538(bracket_team.seed) {
-                        Ok(rating) if fell_back.len() < max_seed_fallbacks => {
-                            fell_back.push(format!(
-                                "  {} ({} seed): {}",
-                                bracket_team.team_name, bracket_team.seed, why
-                            ));
-                            rating
-                        }
-                        _ => {
-                            unresolved.push(format!("  {}: {}", bracket_team.team_name, why));
-                            0.0
-                        }
+        let mut rate = |id: &str, name: &str, seed: i32| match source.rating_for(id, name, seed) {
+            Ok(rating) => rating,
+            Err(why) => {
+                // Seeds are always available — they come from the same
+                // bracket listing as the name — so the per-team fallback
+                // never fails for a reason the field itself can fix.
+                match crate::ratings::seed_rating_538(seed) {
+                    Ok(rating) if fell_back.len() < max_seed_fallbacks => {
+                        fell_back.push(format!("  {} ({} seed): {}", name, seed, why));
+                        rating
+                    }
+                    _ => {
+                        unresolved.push(format!("  {}: {}", name, why));
+                        0.0
                     }
                 }
-            };
+            }
+        };
 
-            teams.push(Arc::new(Team::with_index(
-                bracket_team.team_name.clone(),
-                bracket_team.seed,
-                bracket_team.region.clone(),
-                rating,
-                idx as u8,
-            )));
+        for (idx, slot) in bracket_teams.iter().enumerate() {
+            let (name, region) = (slot.team_name.clone(), slot.region.clone());
+            teams.push(Arc::new(match slot.contenders.as_slice() {
+                [] => {
+                    let rating = rate(&slot.team_id, &slot.team_name, slot.seed);
+                    Team::with_index(name, slot.seed, region, rating, idx as u8)
+                }
+                [a, b] => {
+                    let contenders = [a, b].map(|c| {
+                        (c.team_name.clone(), rate(&c.team_id, &c.team_name, slot.seed))
+                    });
+                    Team::undecided(name, slot.seed, region, contenders, idx as u8)
+                }
+                more => {
+                    return Err(format!(
+                        "{} lists {} contenders; an opening-round game has 2",
+                        slot.team_name,
+                        more.len()
+                    ))
+                }
+            }));
         }
 
         if !unresolved.is_empty() {
@@ -679,12 +775,10 @@ fn validate_field(teams: &[RcTeam]) -> Result<(), String> {
             ));
         }
 
-        let normalized = names::normalize(&team.name);
-        if let Some(other) = seen_names.insert(normalized, &team.name) {
-            problems.push(format!(
-                "duplicate team name: '{}' and '{}'",
-                other, team.name
-            ));
+        for name in std::iter::once(&team.name).chain(team.contenders.iter().map(|(n, _)| n)) {
+            if let Some(other) = seen_names.insert(names::normalize(name), name) {
+                problems.push(format!("duplicate team name: '{}' and '{}'", other, name));
+            }
         }
 
         if !team.rating.is_finite() {
@@ -740,10 +834,6 @@ pub mod tests {
         let mut teams = Vec::new();
         for region in REGION_ORDER.iter() {
             for seed in 1..=16 {
-                // Zero-padded on purpose: "East 1" is a prefix of "East 10",
-                // and `names::resolve` matches on prefixes, so unpadded names
-                // would make this test measure the resolver rather than the
-                // fallback cap.
                 teams.push(BracketTeam::new(
                     format!("{}-{}", region, seed),
                     format!("{} {:02}", region, seed),
@@ -820,15 +910,9 @@ pub mod tests {
             64,
         )
         .expect("everything falls back");
-        // Not an exact count: `names::resolve` also matches on substrings, so
-        // "Midwest 01" resolves to the rated "West 01" too. What matters is that
-        // the overwhelming majority fell back and that a team the fit actually
-        // knows kept its rating.
-        assert!(
-            permissive.fell_back.len() >= 60,
-            "nearly the whole field should fall back, got {}",
-            permissive.fell_back.len()
-        );
+        // Exactly the two teams the fit knows keep their ratings. "Midwest 01"
+        // contains "West 01" and used to be given its rating.
+        assert_eq!(permissive.fell_back.len(), 62);
         assert!(
             !permissive
                 .fell_back
@@ -879,6 +963,135 @@ pub mod tests {
 
     pub fn tournament() -> TournamentInfo {
         TournamentInfo::from_teams(field()).expect("valid field")
+    }
+
+    /// The standard field with the East 11 seed still being played for by two
+    /// schools `gap` points of margin apart.
+    fn field_with_an_undecided_slot(gap: f64) -> (Vec<RcTeam>, usize) {
+        let mut teams = field();
+        let slot = 10; // East 11
+        let base = teams[slot].rating;
+        let better = base + (gap * crate::ratings::RATING_538_PER_POINT) as f32;
+        teams[slot] = Arc::new(Team::undecided(
+            "Texas/NC State".into(),
+            11,
+            "East".into(),
+            [("Texas".into(), better), ("NC State".into(), base)],
+            slot as u8,
+        ));
+        (teams, slot)
+    }
+
+    /// Slot-by-slot averaging against the truth, which is to solve the bracket
+    /// once for each school that could be in it and weight the two by who gets
+    /// through. Six points is wider than any of 2026's four opening-round games.
+    #[test]
+    fn an_undecided_slot_is_close_to_the_exact_mixture_of_its_two_outcomes() {
+        let (teams, slot) = field_with_an_undecided_slot(6.0);
+        let outcomes: Vec<(f64, f32)> = teams[slot].outcomes().collect();
+        assert!((outcomes[0].0 - 0.699).abs() < 0.001, "{:?}", outcomes);
+        let mut worst = 0.0f64;
+
+        let settled: Vec<TournamentInfo> = outcomes
+            .iter()
+            .map(|&(_, rating)| {
+                let mut teams = teams.clone();
+                teams[slot] =
+                    Arc::new(Team::with_index("Decided".into(), 11, "East".into(), rating, 10));
+                TournamentInfo::from_teams(teams).unwrap()
+            })
+            .collect();
+        let mixed = TournamentInfo::from_teams(teams).unwrap();
+
+        for game in 0..NUM_GAMES {
+            for team in 0..NUM_TEAMS as u8 {
+                let exact: f64 = outcomes
+                    .iter()
+                    .zip(&settled)
+                    .map(|((p, _), t)| p * t.advancement.win_prob(game, team))
+                    .sum();
+                let got = mixed.advancement.win_prob(game, team);
+                worst = worst.max((got - exact).abs());
+                assert!(
+                    (got - exact).abs() < 0.01,
+                    "game {} team {}: {} against {}",
+                    game,
+                    team,
+                    got,
+                    exact
+                );
+            }
+        }
+        println!("largest error {:.4}", worst);
+    }
+
+    #[test]
+    fn an_undecided_slot_leaves_every_other_matchup_alone() {
+        let (teams, slot) = field_with_an_undecided_slot(4.0);
+        let mixed = TournamentInfo::from_teams(teams).unwrap();
+        let plain = tournament();
+        for a in 0..NUM_TEAMS as u8 {
+            for b in 0..NUM_TEAMS as u8 {
+                let p = mixed.prob_cache.get(a, b);
+                if a as usize != slot && b as usize != slot {
+                    assert_eq!(p, plain.prob_cache.get(a, b));
+                }
+                assert!((p + mixed.prob_cache.get(b, a) - 1.0).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn either_school_in_an_undecided_slot_finds_the_slot() {
+        let (teams, slot) = field_with_an_undecided_slot(4.0);
+        let t = TournamentInfo::from_teams(teams).unwrap();
+        for name in ["Texas", "NC State", "Texas/NC State", "North Carolina State"] {
+            assert_eq!(t.find_team(name).unwrap().team_index as usize, slot, "{}", name);
+        }
+        assert!(t.find_team("Texas Tech").is_err());
+    }
+
+    /// `--lock-team Florida` with only South Florida in the field.
+    #[test]
+    fn a_name_that_resembles_a_team_in_the_field_does_not_find_it() {
+        let mut teams = field();
+        teams[10] =
+            Arc::new(Team::with_index("South Florida".into(), 11, "East".into(), 80.0, 10));
+        let t = TournamentInfo::from_teams(teams).unwrap();
+        let err = t.find_team("Florida").unwrap_err().to_string();
+        assert!(err.contains("did you mean") && err.contains("South Florida"), "{}", err);
+        // Another feed's spelling of the same school does.
+        assert_eq!(t.find_team("South Fla.").unwrap().team_index, 10);
+    }
+
+    /// Both contenders are rated from the game log, by id, like anyone else.
+    #[test]
+    fn contenders_are_rated_individually() {
+        use crate::game_result::Contender;
+        let mut slots = bracket_field();
+        let contender = |name: &str| Contender {
+            team_id: name.to_lowercase(),
+            team_name: name.to_string(),
+        };
+        slots[10] = BracketTeam::undecided(
+            contender("Texas"),
+            contender("Akron"),
+            11,
+            slots[10].region.clone(),
+        );
+        let layout = REGION_ORDER.map(|r| r.to_string());
+        let rated = |slots| {
+            TournamentInfo::from_rating_source_with_layout(&RatingSource::Seed, slots, &layout, 0)
+        };
+        let info = rated(slots.clone()).expect("valid field").info;
+        let names: Vec<&str> = info.teams[10].contenders.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names, ["Texas", "Akron"]);
+        // Same seed, same seed rating: the slot plays exactly like that seed.
+        assert!((info.teams[10].rating - info.teams[26].rating).abs() < 1e-3);
+
+        // The same school cannot be playing for two slots.
+        slots[42] = BracketTeam::new("texas".into(), "Texas".into(), 11, slots[42].region.clone());
+        assert!(rated(slots).unwrap_err().contains("duplicate team name"));
     }
 
     #[test]

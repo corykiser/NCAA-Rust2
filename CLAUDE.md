@@ -18,8 +18,13 @@ The single-bracket problem is solved **exactly** (`src/exact.rs`) — maximizing
 # Build the project
 cargo build --release
 
-# Run with default settings (ESPN data source)
+# Run with default settings (BartTorvik ratings, this season's bracket).
+# Errors until the bracket is published on Selection Sunday.
 cargo run --release
+cargo run --release -- --sample-bracket       # 2024 field as a stand-in
+
+# A particular tournament; the season follows from the year
+cargo run --release -- --tournament-year 2026
 
 # Run with specific data source
 cargo run --release -- --source torvik  # BartTorvik game log (default)
@@ -31,8 +36,8 @@ cargo run --release -- --source csv     # Frozen 2023 FiveThirtyEight snapshot
 cargo run --release -- --portfolio 5 --portfolio-strategy exact-basis
 
 # Optimize P(finish first) against the real public field instead of raw points
-cargo run --release -- --portfolio 3 --objective first-place \
-    --fetch-picks 2024 --pool-entries 200
+cargo run --release -- --tournament-year 2027 --portfolio 3 \
+    --objective first-place --fetch-picks 2027 --pool-entries 200
 cargo run --release -- --portfolio 5 --portfolio-strategy ga-whole
 cargo run --release -- --portfolio 5 --portfolio-strategy ga-sequential
 cargo run --release -- --portfolio 5 --portfolio-strategy annealing
@@ -88,9 +93,10 @@ scanning. Parallelism is kept to **one level** — see `src/score.rs`.
 |------|---------|-------------|
 | `--ratings` | adjusted | Rating model: adjusted, elo, seed |
 | `--source` | torvik | Where game results come from: torvik, ncaa, espn, csv |
-| `--season` | auto | Season format: "2024-2025" |
-| `--tournament-year` | - | Year to fetch bracket teams |
+| `--season` | auto | Season format: "2024-2025". Follows `--tournament-year`; disagreeing with it is an error |
+| `--tournament-year` | auto | Tournament to fill in. Follows `--season` |
 | `--bracket-file` | - | Local JSON file with bracket teams |
+| `--sample-bracket` | false | Use the 2024 field as a stand-in before the bracket is published |
 | `--generations` | 200 | Genetic algorithm generations |
 | `--batch-size` | 1000 | Monte Carlo simulations per scoring (legacy mode) |
 | `--portfolio` | - | Number of brackets to generate |
@@ -158,7 +164,7 @@ Key commands:
 cargo run --release
 
 # Portfolio with GA and best-ball scoring
-cargo run --release -- --portfolio 5 --portfolio-strategy ga -v
+cargo run --release -- --portfolio 5 --portfolio-strategy ga-whole -v
 
 # Hybrid SA+GA for single bracket
 cargo run --release -- --optimization-mode hybrid -v
@@ -321,7 +327,12 @@ and sets each bit against the real opponent.
 Mutation and crossover rewrite the bit vector, so a lock applied only to a
 starting bracket is gone after one generation. `LockSet::repair` is applied to
 every candidate the optimizers produce, and `ConstrainedBracketBuilder` verifies
-the constraints hold before returning.
+the constraints hold before returning. Every portfolio strategy takes the
+`LockSet`; a new one that does not is a flag the user passed and nobody read.
+
+`LockSet::new` sorts the locks shallowest first, and repair depends on it:
+forcing a team to a round re-decides the games above from their retained bits,
+which can hand a deeper lock's game to someone else.
 
 ## Configuration Precedence
 
@@ -358,6 +369,10 @@ effect.
 - **Win probability**: it stays in `[0, 1]`, rises with entries, sits near a
   coin flip against a single opponent, and optimizing it beats the
   expected-score bracket at actually finishing first.
+- **No quiet substitutions**: a similar name never stands in for a school, a
+  failed refresh never discards usable games, one source is never served
+  another's cache, and a missing bracket is an error. The feed and cache tests
+  pass the fetch in as a closure, so none of them needs a network.
 - **Opponent field**: sampled public entries are legal brackets and reproduce
   the marginals they were built from; each round's marginals sum to its number
   of survivors and never rise with round.
@@ -404,6 +419,31 @@ IPs. A non-2xx response is reported as the status it was, and a source that
 refuses the first eight days in a row is abandoned rather than walked for all
 158.
 
+**The opening round.** Four games through 2026, twelve from 2027, played on the
+Tuesday and Wednesday after Selection Sunday. `ncaa_bracket.rs` reads which slot
+each one feeds from `victorBracketPositionId`; until it is played the slot is a
+`BracketTeam` with two `contenders`. `ProbabilityCache::new` is the only place
+that uncertainty enters: a matchup is the average over who might be in it,
+weighted by the contenders' own win probability. The approximation is that a
+slot's games are treated as independent, when a win is evidence that the better
+school got through. A test bounds the error against the exact mixture at 0.01
+for schools six points apart, wider than any 2026 pair.
+
+## Matching Schools Across Feeds (`team_ids.rs`)
+
+Ratings and the bracket come from different feeds that spell schools
+differently, and joining them on name similarity fails silently: "South Florida"
+contains "Florida", so in 2026 an 11-seed was given Florida's rating and came
+out as champion. The join is on the NCAA's slug. The bracket and the NCAA
+scoreboard carry it; `team_ids.csv` maps ESPN's ids and BartTorvik's names onto
+it. A school missing from the table is matched on its exact name or rated from
+its seed, out loud. `names::resolve_exact` is the rule everywhere, including
+`--lock-team`; the looser `names::resolve` is only for `field.rs`, where stray
+matches are outvoted.
+
+The table was derived by pairing the feeds' games on date and score, not typed.
+When a school joins Division I, add its row the same way.
+
 ## Team Ratings (`ratings.rs`)
 
 `ProbabilityCache` turns one number per team into all 2,016 matchup
@@ -439,8 +479,8 @@ Three things in here are load-bearing and were measured, not guessed:
 - **The home term is fitted, not assumed.** Nine seasons put it between 2.44 and
   3.54 points, mean 3.09. `HOME_ADVANTAGE = 100.0` on the Elo path is 4.09
   points, about 30% hot. A fitted edge far from 3.09 means the feed's site flags
-  are wrong — the NCAA and ESPN scoreboards do not mark neutral-site games at
-  all — and the run says so.
+  are wrong — the NCAA scoreboard does not mark neutral-site games at all — and
+  the run says so.
 - **`RIDGE_LAMBDA = 1.0`.** Flat between 0.5 and 2; above 8 it starts to hurt,
   and at 32 the fit is worse than Elo, because over-shrinking compresses exactly
   the strong teams a tournament field is made of.
@@ -476,7 +516,12 @@ seeds in it — a 16 over a 1, and no 1-seed in the Final Four.
 ## Data Caching
 
 API responses are cached in `./data/` directory:
-- `games_{season}.json`: Season game results (6-hour staleness)
-- `bracket_{year}.json`: Tournament field, including the Final Four pairing. A
-  cache without a `region_layout` predates that and is refetched.
+- `games_{source}_{season}.json`: Season game results, one file per source so
+  that no source is served another's games. Refreshed after 6 hours; if that
+  fails, a copy up to 7 days old is used with a warning, because the only other
+  fallback is seeds. A copy written after the season ended is never refetched.
+- `bracket_{year}.json`: Tournament field, including the Final Four pairing and
+  any undecided slots. Used without asking only when all 64 slots are settled
+  and every team has an NCAA id; otherwise refetched, and kept in case that
+  fails.
 - `picks_{year}.json`: ESPN public pick rates (see `src/field.rs`)

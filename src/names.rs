@@ -120,7 +120,58 @@ impl std::fmt::Display for NameError {
 
 impl std::error::Error for NameError {}
 
+/// Resolve `query` against `candidates` on exact normalized equality alone.
+///
+/// Use this wherever a wrong match would go unnoticed: joining ratings to a
+/// bracket, or locking a team. A name that is merely *similar* is reported as a
+/// suggestion, never used — "Kansas City" is not Kansas, and "South Florida" is
+/// not Florida, however much of the one is spelled out in the other.
+pub fn resolve_exact(query: &str, candidates: &[String]) -> Result<usize, NameError> {
+    let needle = normalize(query);
+    let normalized: Vec<String> = candidates.iter().map(|c| normalize(c)).collect();
+    let hits: Vec<usize> = (0..candidates.len())
+        .filter(|&i| !needle.is_empty() && normalized[i] == needle)
+        .collect();
+
+    match hits.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(NameError::NotFound {
+            query: query.to_string(),
+            suggestions: suggest(&needle, &normalized, candidates),
+        }),
+        several => Err(NameError::Ambiguous {
+            query: query.to_string(),
+            matches: several.iter().map(|&i| candidates[i].clone()).collect(),
+        }),
+    }
+}
+
+/// Up to three candidates worth offering someone whose name matched nothing:
+/// those containing it or contained in it, then those that start the same way.
+fn suggest(needle: &str, normalized: &[String], candidates: &[String]) -> Vec<String> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(bool, usize, &String)> = candidates
+        .iter()
+        .zip(normalized)
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(candidate, name)| {
+            let contains = name.contains(needle) || needle.contains(name.as_str());
+            (contains, shared_prefix_len(name, needle), candidate)
+        })
+        .filter(|(contains, shared, _)| *contains || *shared >= 3)
+        .collect();
+    scored.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(b.2)));
+    scored.into_iter().take(3).map(|(_, _, name)| name.clone()).collect()
+}
+
 /// Resolve `query` against `candidates`, returning the index of the single match.
+///
+/// The looser tiers *will* match a different school when the right one is not
+/// among the candidates, so this is only for a handful of candidates already
+/// narrowed by something else, where a stray match is outvoted — see
+/// `field::resolve_teams`. Everything else wants [`resolve_exact`].
 ///
 /// Tiers are tried in order and the first tier that produces any match decides
 /// the outcome: exactly one match resolves, more than one is an error. A looser
@@ -169,18 +220,9 @@ pub fn resolve(query: &str, candidates: &[String]) -> Result<usize, NameError> {
         }
     }
 
-    // Nothing matched at any tier: offer names sharing a leading run of characters.
-    let mut scored: Vec<(usize, &String)> = candidates
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (shared_prefix_len(&normalized[i], &needle), name))
-        .filter(|(len, _)| *len >= 3)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-
     Err(NameError::NotFound {
         query: query.to_string(),
-        suggestions: scored.into_iter().take(3).map(|(_, n)| n.clone()).collect(),
+        suggestions: suggest(&needle, &normalized, candidates),
     })
 }
 
@@ -266,6 +308,31 @@ mod tests {
         t.reverse();
         let second = t[resolve("Texas", &t).unwrap()].clone();
         assert_eq!(first, second);
+    }
+
+    /// Every pair here is a school the old join silently rated as another one.
+    #[test]
+    fn an_exact_resolve_never_substitutes_a_similar_school() {
+        for (query, other) in [
+            ("South Florida", "Florida"),
+            ("Northern Iowa", "Iowa"),
+            ("Kansas City", "Kansas"),
+            ("Ga. Southern", "Southern"),
+            ("FAU", "Stephen F. Austin"),
+            ("N Kentucky", "Kentucky"),
+        ] {
+            let candidates = vec![other.to_string(), "Duke".to_string()];
+            assert!(resolve(query, &candidates).is_ok(), "{}: the trap is gone", query);
+            match resolve_exact(query, &candidates).unwrap_err() {
+                NameError::NotFound { suggestions, .. } => {
+                    assert_eq!(suggestions, vec![other.to_string()], "{}", query)
+                }
+                e => panic!("{}: {:?}", query, e),
+            }
+        }
+        let t = teams();
+        assert_eq!(t[resolve_exact("UConn", &t).unwrap()], "Connecticut");
+        assert_eq!(t[resolve_exact("Michigan State", &t).unwrap()], "Michigan St");
     }
 
     #[test]

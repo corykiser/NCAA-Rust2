@@ -191,7 +191,15 @@ pub struct LockSet {
 }
 
 impl LockSet {
-    pub fn new(locks: Vec<TeamLock>) -> Self {
+    /// Holds the locks shallowest first, which is the order repairing needs.
+    ///
+    /// Forcing a team to a round re-decides the games above that round from
+    /// their retained bits, and a bit means "the lower seed wins" — so with a
+    /// different opponent there it can name a different winner. Applied deepest
+    /// first, a second lock could knock out the first. Shallowest first, the
+    /// games a later lock re-decides are above anything an earlier one needs.
+    pub fn new(mut locks: Vec<TeamLock>) -> Self {
+        locks.sort_by_key(|lock| lock.wins_required);
         LockSet { locks }
     }
 
@@ -1096,6 +1104,48 @@ mod tests {
         for _ in 0..300 {
             bracket = TeamRoundMutator::mutate(&bracket, &t, &scoring);
             assert_legal(&bracket);
+        }
+    }
+
+    /// Two locks that can both hold have to both hold, whichever way round they
+    /// were given. Applied deepest first, forcing the finalist from the other
+    /// half re-decided the final from a bit that meant a different matchup, and
+    /// the locked champion lost it.
+    #[test]
+    fn compatible_locks_hold_in_either_order() {
+        let t = tournament();
+        let scoring = ScoringConfig::default();
+        let locks: Vec<TeamLock> = t
+            .teams
+            .iter()
+            .flat_map(|team| {
+                [2, 4, 5, 6].map(|wins_required| TeamLock {
+                    team_index: team.team_index,
+                    wins_required,
+                })
+            })
+            .collect();
+
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut checked = 0;
+        while checked < 2_000 {
+            let pair = [
+                locks[rng.gen_range(0..locks.len())],
+                locks[rng.gen_range(0..locks.len())],
+            ];
+            if crate::exact::forced_winners(&t, &pair).is_err() {
+                continue;
+            }
+            let base = Picks::sample(&t, &mut rng);
+            for order in [pair.to_vec(), vec![pair[1], pair[0]]] {
+                let set = LockSet::new(order);
+                let mut picks = base;
+                set.repair_picks(&mut picks, &t);
+                assert!(set.holds(&picks), "{:?}", pair);
+                let bits = set.repair_binary((0..63).map(|g| base.bit(g)).collect(), &t);
+                assert!(set.is_satisfied(&Bracket::new_from_binary(&t, &bits, Some(&scoring))));
+            }
+            checked += 1;
         }
     }
 

@@ -1,20 +1,29 @@
 //! The tournament field, from the NCAA's own published bracket.
 //!
 //! `ncaa-api.henrygd.me/brackets/basketball-men/d1/{year}` mirrors the bracket
-//! behind ncaa.com: all 67 games, each with a `bracketPositionId` that encodes
-//! its round and slot, and each team carrying its seed. It is free, needs no
-//! key, and is authoritative — which the alternative was not. Reconstructing
-//! the field by scraping tournament scoreboards guessed regions out of the
-//! headline text of game notes, and could not produce a bracket at all until
-//! the games had been scheduled.
+//! behind ncaa.com: every game, each with a `bracketPositionId` that encodes its
+//! round and slot, and each team carrying its seed and the NCAA's own id for it.
+//! It is free, needs no key, and is authoritative — which the alternative was
+//! not. Reconstructing the field by scraping tournament scoreboards guessed
+//! regions out of the headline text of game notes, and could not produce a
+//! bracket at all until the games had been scheduled.
 //!
 //! Position ids are `RSS`: round digit, then slot. `2xx` is the round of 64,
 //! `3xx` the round of 32, up to `701` for the final. Sections 2-5 are the four
-//! regions; section 1 is the First Four and section 6 is the Final Four.
+//! regions; section 1 is the opening round and section 6 is the Final Four.
+//!
+//! The opening round is why a slot can be undecided. Between Selection Sunday
+//! and Wednesday night, twelve of the 64 slots belong to one of two schools that
+//! have yet to play each other; see [`settle_opener`].
 
-use crate::game_result::BracketTeam;
-use crate::names;
+use crate::game_result::{BracketTeam, Contender};
+use crate::team_ids;
 use serde_json::Value;
+use std::ops::RangeInclusive;
+
+/// `bracketPositionId`s of the opening round: four games through 2026, twelve
+/// from 2027, when the field went from 68 teams to 76.
+const OPENING_ROUND: RangeInclusive<i64> = 101..=199;
 
 /// First and last `bracketPositionId` of the round of 64.
 const R64_FIRST: i64 = 201;
@@ -35,6 +44,13 @@ pub struct BracketField {
     /// pairing decides which teams can ever meet, and so which bracket the
     /// optimizer thinks is best.
     pub region_layout: [String; 4],
+}
+
+impl BracketField {
+    /// Slots two schools are still playing for.
+    pub fn undecided(&self) -> impl Iterator<Item = &BracketTeam> {
+        self.teams.iter().filter(|t| t.is_undecided())
+    }
 }
 
 pub fn bracket_url(year: i32) -> String {
@@ -100,6 +116,19 @@ pub fn parse_bracket(json: &Value, year: i32) -> Result<BracketField, String> {
         ));
     }
 
+    // Opening-round games, by the round-of-64 game each one feeds.
+    let mut openers: Vec<(i64, &Value)> = Vec::new();
+    for game in games {
+        if let (Some(position), Some(feeds)) = (
+            game.get("bracketPositionId").and_then(|p| p.as_i64()),
+            game.get("victorBracketPositionId").and_then(|v| v.as_i64()),
+        ) {
+            if OPENING_ROUND.contains(&position) {
+                openers.push((feeds, game));
+            }
+        }
+    }
+
     let mut teams: Vec<BracketTeam> = Vec::with_capacity(64);
     let mut unresolved: Vec<String> = Vec::new();
 
@@ -122,47 +151,34 @@ pub fn parse_bracket(json: &Value, year: i32) -> Result<BracketField, String> {
             .map(|(_, name)| name.clone())
             .ok_or_else(|| format!("game {} is in unknown section {}", position, section))?;
 
-        let sides = game
-            .get("teams")
-            .and_then(|t| t.as_array())
-            .ok_or_else(|| format!("game {} has no teams", position))?;
+        let mut sides: Vec<BracketTeam> = schools_in(game)
+            .into_iter()
+            .map(|s| BracketTeam::new(s.id, s.name, s.seed, region.clone()))
+            .collect();
 
-        for side in sides {
-            let seed = side.get("seed").and_then(|s| s.as_i64()).unwrap_or(0) as i32;
-            let name = side
-                .get("nameShort")
-                .and_then(|n| n.as_str())
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| side.get("nameFull").and_then(|n| n.as_str()));
-
-            match (name, seed) {
-                (Some(name), 1..=16) => teams.push(BracketTeam::new(
-                    names::normalize(name),
-                    name.trim().to_string(),
-                    seed,
-                    region.clone(),
-                )),
-                // A First Four slot that has not been decided yet: the feed
-                // carries a placeholder rather than a school.
-                _ => unresolved.push(format!(
-                    "  {} seed in the {} (round-of-64 game {})",
-                    if seed > 0 {
-                        seed.to_string()
-                    } else {
-                        "unknown".to_string()
-                    },
-                    region,
-                    position
-                )),
-            }
+        for (_, opener) in openers.iter().filter(|(feeds, _)| *feeds == position) {
+            settle_opener(&mut sides, &schools_in(opener), &region);
         }
+
+        if sides.len() != 2 {
+            unresolved.push(format!(
+                "  round-of-64 game {} in the {}: {}",
+                position,
+                region,
+                match sides.as_slice() {
+                    [] => "neither team is known".to_string(),
+                    [only] => format!("no opponent yet for {} ({} seed)", only.team_name, only.seed),
+                    more => format!("{} teams listed", more.len()),
+                }
+            ));
+        }
+        teams.extend(sides);
     }
 
     if !unresolved.is_empty() {
         return Err(format!(
-            "{} slot(s) in the {} bracket are not filled in yet:\n{}\n\
-             First Four winners are not known until Wednesday night. Rerun \
-             after they are played, or supply the field with --bracket-file.",
+            "{} game(s) in the {} bracket are not filled in yet:\n{}\n\
+             Rerun once the full field is announced, or supply it with --bracket-file.",
             unresolved.len(),
             year,
             unresolved.join("\n")
@@ -183,6 +199,70 @@ pub fn parse_bracket(json: &Value, year: i32) -> Result<BracketField, String> {
         teams,
         region_layout,
     })
+}
+
+/// A school as the bracket feed names it.
+struct School {
+    id: String,
+    name: String,
+    seed: i32,
+    won: bool,
+}
+
+/// The schools listed in a game, leaving out sides still to be decided, which
+/// the feed carries as a placeholder or not at all.
+fn schools_in(game: &Value) -> Vec<School> {
+    let text = |side: &Value, key: &str| {
+        side.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    game.get("teams")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|side| {
+            let seed = side.get("seed").and_then(|s| s.as_i64()).unwrap_or(0) as i32;
+            let name = text(side, "nameShort").or_else(|| text(side, "nameFull"))?;
+            (1..=16).contains(&seed).then(|| School {
+                id: text(side, "seoname")
+                    .and_then(|slug| team_ids::from_slug(&slug))
+                    .unwrap_or_else(|| team_ids::from_name_or_normalized(&name)),
+                name,
+                seed,
+                won: side.get("isWinner").and_then(|w| w.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Fill the round-of-64 slot an opening-round game feeds.
+///
+/// Before that game is played the slot is genuinely one of two schools, and
+/// waiting for the answer is not an option: with twelve of these games the
+/// field is not settled until Wednesday night, and pools lock on Thursday. So
+/// the slot goes into the field undecided. Once it has been played the winner
+/// takes the slot, whether or not the round-of-64 game has caught up yet.
+fn settle_opener(sides: &mut Vec<BracketTeam>, playing: &[School], region: &str) {
+    let [a, b] = playing else { return };
+    if sides.iter().any(|side| side.team_id == a.id || side.team_id == b.id) {
+        return;
+    }
+    // Anything else on the contenders' seed line is a stand-in for them.
+    sides.retain(|side| side.seed != a.seed && side.seed != b.seed);
+
+    // First-round seeds sum to 17, so the opponent fixes the slot's seed.
+    let seed = sides.first().map_or(a.seed, |opponent| 17 - opponent.seed);
+    let contender = |s: &School| Contender {
+        team_id: s.id.clone(),
+        team_name: s.name.clone(),
+    };
+    sides.push(match playing.iter().find(|s| s.won) {
+        Some(w) => BracketTeam::new(w.id.clone(), w.name.clone(), seed, region.to_string()),
+        None => BracketTeam::undecided(contender(a), contender(b), seed, region.to_string()),
+    });
 }
 
 /// Work out which regions meet in which semifinal.
@@ -364,6 +444,117 @@ mod tests {
         feed["championships"][0]["games"][0]["teams"][1] =
             json!({"seed": 16, "nameShort": "", "nameFull": null});
         let err = parse_bracket(&feed, 2026).unwrap_err();
+        assert!(err.contains("not filled in yet"), "{}", err);
+        assert!(err.contains("no opponent yet for S1 of 2 (1 seed)"), "{}", err);
+    }
+
+    /// The twelve round-of-64 games the opening round feeds in 2027, and whether
+    /// each one's slot is the 16, 15, 12 or 11 seed. The positions are
+    /// illustrative; the parser reads them off the feed.
+    const OPENERS_2027: [(i64, i64); 12] = [
+        (201, 16), (209, 16), (217, 16), (225, 16), (208, 15), (216, 15),
+        (203, 12), (211, 12), (205, 11), (213, 11), (221, 11), (229, 11),
+    ];
+
+    /// The 2027 feed on Selection Sunday: the round-of-64 games those twelve
+    /// feed have one team each, and the opening round holds the other 24.
+    fn feed_2027() -> Value {
+        let mut feed = feed();
+        let games = feed["championships"][0]["games"].as_array_mut().unwrap();
+        for (i, (feeds, seed)) in OPENERS_2027.iter().enumerate() {
+            let slot = games
+                .iter_mut()
+                .find(|g| g["bracketPositionId"] == json!(feeds))
+                .unwrap();
+            slot["teams"].as_array_mut().unwrap().retain(|t| t["seed"] != json!(seed));
+            assert_eq!(slot["teams"].as_array().unwrap().len(), 1);
+            games.push(json!({
+                "bracketPositionId": 101 + i as i64,
+                "sectionId": 1,
+                "victorBracketPositionId": feeds,
+                "victorGamePosition": "Bottom",
+                "teams": [
+                    {"seed": seed, "nameShort": format!("Opener {} A", i), "seoname": format!("opener-{}-a", i), "isWinner": false},
+                    {"seed": seed, "nameShort": format!("Opener {} B", i), "seoname": format!("opener-{}-b", i), "isWinner": false},
+                ]
+            }));
+        }
+        feed
+    }
+
+    fn game_mut(feed: &mut Value, position: i64) -> &mut Value {
+        feed["championships"][0]["games"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|g| g["bracketPositionId"] == json!(position))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_76_team_field_is_usable_before_the_opening_round_is_played() {
+        let field = parse_bracket(&feed_2027(), 2027).expect("parses on Selection Sunday");
+        assert_eq!(field.teams.len(), 64);
+        assert_eq!(field.undecided().count(), 12);
+
+        for region in ["East", "West", "South", "Midwest"] {
+            let mut seeds: Vec<i32> =
+                field.teams.iter().filter(|t| t.region == region).map(|t| t.seed).collect();
+            seeds.sort_unstable();
+            assert_eq!(seeds, (1..=16).collect::<Vec<_>>(), "seeds in {}", region);
+        }
+
+        let slot = field.undecided().next().unwrap();
+        assert_eq!((slot.seed, slot.region.as_str()), (16, "East"));
+        assert_eq!(slot.team_name, "Opener 0 A/Opener 0 B");
+        assert_eq!(slot.contenders[1].team_id, "ncaa:opener-0-b");
+
+        // And it is a field the optimizer can actually solve.
+        let solved = crate::ingest::TournamentInfo::from_rating_source_with_layout(
+            &crate::ingest::RatingSource::Seed,
+            field.teams,
+            &field.region_layout,
+            0,
+        );
+        assert!(solved.is_ok(), "{:?}", solved.err());
+    }
+
+    #[test]
+    fn a_placeholder_side_does_not_hide_the_two_schools_behind_it() {
+        let mut feed = feed_2027();
+        game_mut(&mut feed, 221)["teams"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seed": 11, "nameShort": "TEX/NCST"}));
+        let field = parse_bracket(&feed, 2027).expect("parses");
+        assert_eq!(field.teams.len(), 64);
+        assert_eq!(field.undecided().count(), 12);
+        assert!(field.teams.iter().all(|t| t.team_name != "TEX/NCST"));
+    }
+
+    #[test]
+    fn a_played_opener_settles_its_slot() {
+        // The round-of-64 game has already been filled in...
+        let mut feed = feed_2027();
+        game_mut(&mut feed, 201)["teams"].as_array_mut().unwrap().push(
+            json!({"seed": 16, "nameShort": "Opener 0 B", "seoname": "opener-0-b"}),
+        );
+        // ...and one where the result is in but the bracket has not moved on.
+        game_mut(&mut feed, 102)["teams"][0]["isWinner"] = json!(true);
+
+        let field = parse_bracket(&feed, 2027).expect("parses");
+        assert_eq!(field.teams.len(), 64);
+        assert_eq!(field.undecided().count(), 10);
+        let has = |id: &str| field.teams.iter().any(|t| t.team_id == id);
+        assert!(has("ncaa:opener-0-b") && !has("ncaa:opener-0-a"));
+        assert!(has("ncaa:opener-1-a") && !has("ncaa:opener-1-b"));
+    }
+
+    #[test]
+    fn an_opener_without_its_teams_is_still_an_error() {
+        let mut feed = feed_2027();
+        game_mut(&mut feed, 101)["teams"] = json!([]);
+        let err = parse_bracket(&feed, 2027).unwrap_err();
         assert!(err.contains("not filled in yet"), "{}", err);
     }
 
